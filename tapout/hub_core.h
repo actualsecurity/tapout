@@ -28,6 +28,7 @@ static const uint32_t HUB_FALLBACK_MS      = 20000;   // status not taken by now
 static const uint32_t HUB_FALLBACK_HARD_MS = 45000;   // ...even if an attempt is still running
 static const uint32_t HUB_HB_PERIOD_MS     = 5UL * 60UL * 1000UL;
 static const uint32_t HUB_HB_FRESH_MS      = 11UL * 60UL * 1000UL; // ntfy heartbeat stays quiet this long after one was accepted
+static const uint32_t HUB_NTFY_HB_COVERED_MS = 24UL * 60UL * 60UL * 1000UL; // ntfy heartbeat while the hub takes ours
 static const uint32_t HUB_AUTH_PAUSE_MS    = 60UL * 1000UL;        // 401/403: x2 each time...
 static const uint32_t HUB_AUTH_PAUSE_MAX_MS = 30UL * 60UL * 1000UL; // ...up to this
 static const size_t   HUB_JSON_MAX         = 4096;    // contract: an event is 4 KB at most
@@ -108,6 +109,30 @@ static inline bool hubParseUrl(const char* url, HubUrl* out) {
   while (b && out->base[b - 1] == '/') b--;
   out->base[b] = 0;
   return true;
+}
+
+// Same host, port and path (a trailing slash or the host's case do not count).
+static inline bool hubSameUrl(const char* a, const char* b) {
+  HubUrl x, y;
+  if (!hubParseUrl(a, &x) || !hubParseUrl(b, &y) || x.port != y.port || strcmp(x.base, y.base)) return false;
+  size_t i = 0;
+  for (; x.host[i] && y.host[i]; i++) {
+    char p = x.host[i], q = y.host[i];
+    if (p >= 'A' && p <= 'Z') p = (char)(p + 32);
+    if (q >= 'A' && q <= 'Z') q = (char)(q + 32);
+    if (p != q) return false;
+  }
+  return !x.host[i] && !y.host[i];
+}
+
+// A stored key or Access value must never reach a host it was not given for:
+// when hub_url changes, every stored one that the same request does not replace
+// is removed. storedUrl / newUrl: "" = none.
+static const uint8_t HUB_DROP_KEY = 1, HUB_DROP_CF_ID = 2, HUB_DROP_CF_SECRET = 4;
+static inline uint8_t hubCredsToDrop(const char* storedUrl, const char* newUrl,
+                                     bool newKey, bool newId, bool newSecret) {
+  if ((!storedUrl[0] && !newUrl[0]) || hubSameUrl(storedUrl, newUrl)) return 0;
+  return (uint8_t)((newKey ? 0 : HUB_DROP_KEY) | (newId ? 0 : HUB_DROP_CF_ID) | (newSecret ? 0 : HUB_DROP_CF_SECRET));
 }
 
 // ---------------------------------------------------------------- JSON
@@ -549,6 +574,13 @@ static inline HubHandBack hubTake(HubQ& q, uint32_t now, bool crewBusy, bool hub
 
 static inline bool hubHeartbeatFresh(const HubQ& q, uint32_t now) {
   return q.everHb && now - q.hbTakenMs < HUB_HB_FRESH_MS;
+}
+
+// While the hub takes heartbeats the ntfy one still goes once a day: it is what
+// notices a revoked ntfy token or a used-up quota before a real ring does.
+// lastMs = millis() of the last ntfy heartbeat, 0 = none yet.
+static inline bool hubNtfyHeartbeatSkip(bool covered, uint32_t lastMs, uint32_t now) {
+  return covered && lastMs && now - lastMs < HUB_NTFY_HB_COVERED_MS;
 }
 
 static inline int hubWaitingCount(const HubQ& q) {

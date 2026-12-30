@@ -87,6 +87,38 @@ static void testSettings() {
   check("header: space / empty / long refused", !hubHeaderValueOk("a b", 159) && !hubHeaderValueOk("", 159) && !hubHeaderValueOk("abcd", 3));
 }
 
+static void testUrlChange() {
+  const char* a = "https://hub.example.org";
+  check("same url: slash, case, default port", hubSameUrl(a, "https://HUB.example.org/") && hubSameUrl(a, "https://hub.example.org:443"));
+  check("same url: other host, port, path", !hubSameUrl(a, "https://other.example.org") && !hubSameUrl(a, "https://hub.example.org:8443")
+        && !hubSameUrl(a, "https://hub.example.org/x") && !hubSameUrl(a, "https://hub.example.org.evil.example") && !hubSameUrl("", ""));
+  const uint8_t all = HUB_DROP_KEY | HUB_DROP_CF_ID | HUB_DROP_CF_SECRET;
+  check("creds: same url again keeps them", hubCredsToDrop(a, a, false, false, false) == 0);
+  check("creds: another host drops all", hubCredsToDrop(a, "https://other.example.org", false, false, false) == all);
+  check("creds: a new key does not carry the old Access values", hubCredsToDrop(a, "https://other.example.org", true, false, false)
+        == (HUB_DROP_CF_ID | HUB_DROP_CF_SECRET));
+  check("creds: all sent with the url", hubCredsToDrop(a, "https://other.example.org", true, true, true) == 0);
+  check("creds: url cleared drops them", hubCredsToDrop(a, "", false, false, false) == all);
+  check("creds: url set where none was stored drops them", hubCredsToDrop("", a, false, false, false) == all);
+  check("creds: blank url over none (setup form) changes nothing", hubCredsToDrop("", "", false, false, false) == 0);
+}
+
+static void testNtfyHeartbeat() {
+  const uint32_t day = HUB_NTFY_HB_COVERED_MS, six = 6UL * 3600UL * 1000UL;
+  check("ntfy hb: not covered never skips", !hubNtfyHeartbeatSkip(false, 1, 1 + six));
+  check("ntfy hb: first one always goes", !hubNtfyHeartbeatSkip(true, 0, 5000));
+  check("ntfy hb: covered -> skipped for a day, then sent", hubNtfyHeartbeatSkip(true, 1, day) && !hubNtfyHeartbeatSkip(true, 1, day + 1));
+  // the sketch's two lines, over three days; the hub stops taking them at 30 h
+  uint32_t last = 0; std::vector<uint32_t> sent;
+  for (uint32_t t = 1000; t < 72UL * 3600UL * 1000UL; t += 60000) {
+    if (last && t - last < six) continue;
+    if (hubNtfyHeartbeatSkip(t < 30UL * 3600UL * 1000UL, last, t)) continue;
+    last = t; sent.push_back(t / 3600000);
+  }
+  check("ntfy hb: daily while covered, then 6-hourly at once",
+        sent.size() > 5 && sent[0] == 0 && sent[1] == 24 && sent[2] == 30 && sent[3] == 36 && sent[4] == 42);
+}
+
 // ------------------------------------------------------- JSON
 static void testJson() {
   char out[64];
@@ -162,7 +194,8 @@ static void testAnswer() {
 
   int certs = 0;
   for (const char* p = HUB_ROOT_CAS; (p = strstr(p, "-----BEGIN CERTIFICATE-----")); p++) certs++;
-  check("roots: 14 pinned", certs == 14);
+  check("roots: 10 pinned", certs == 10);
+  check("roots: newline-terminated PEM blocks", strstr(HUB_ROOT_CAS, "-----END CERTIFICATE-----\n-----BEGIN") != nullptr);
 }
 
 // ------------------------------------------------------- queue
@@ -558,6 +591,8 @@ static void testSketch() {
 
 int main() {
   testSettings();
+  testUrlChange();
+  testNtfyHeartbeat();
   testJson();
   testAnswer();
   testQueue();

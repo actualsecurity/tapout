@@ -582,7 +582,12 @@ curl -u crew:<web_pass> http://<device-ip>/provision \
 
 It applies at once, with no reboot (the setup portal has the same four fields).
 All four are write-only, like `ntfy_token`: never shown on a page, in JSON or on
-serial. `hub_url` must be `https://`. NVS keys: `hub_url`, `hub_key`,
+serial. `hub_url` must be `https://`.
+
+**Changing `hub_url` removes the stored key and Access values** that are not sent
+in the same request, so a stored key can never be sent to another host (clearing
+the url does the same). The answer says so in `hub_note`. Sending the same url
+again keeps them. NVS keys: `hub_url`, `hub_key`,
 `hub_cf_id`, `hub_cf_secret` (and `hub_tripped`, set by the guard below).
 
 **Firewall:** allow outbound **TCP 443 to the hub's host name**. The hub sits
@@ -601,23 +606,21 @@ its status messages go to ntfy.
 |---|---|---|
 | Crew page | ntfy CALL topic (and a copy of the ring to the hub) | ntfy CALL topic |
 | Status messages, restart and crash reports | hub only | ntfy STATUS, after at most about 20 s (45 s if a request is stuck) |
-| Heartbeat | hub, every 5 min; the ntfy one pauses | ntfy heartbeat as before (resumes once no hub heartbeat was accepted for 11 min) |
+| Heartbeat | hub, every 5 min; the ntfy one drops to once a day | ntfy heartbeat as before, 6-hourly (from when no hub heartbeat was accepted for 11 min) |
 | OTA staged / trial result / rollback | ntfy STATUS | ntfy STATUS |
 
-The ntfy heartbeat is also not paused while ntfy is refusing sends. The dead-man
-check-in is unchanged. An accepted status message is one the hub answered with
+The daily ntfy heartbeat is what notices a revoked ntfy token or a used-up quota
+before a real ring does; while ntfy is refusing sends the 6-hourly schedule stays.
+The dead-man check-in is unchanged. An accepted status message is one the hub answered with
 `200`, `"ok":true` and the event's id.
-
-While the ntfy heartbeat is paused, a rejected ntfy token or a used-up ntfy quota
-may not be noticed until the next crew page. Keep the dead-man check set up, and
-test the crew path after changing the ntfy token.
 
 ### How it behaves
 
 - A task of its own does the network, on the other core from `loop()`, with a
   fixed queue (4 slots for rings, 8 for everything else).
 - **TLS is verified** against pinned public roots (`tapout/hub_roots.h`: Google
-  Trust Services, Let's Encrypt, SSL.com, Sectigo) and the host name. The
+  Trust Services, Let's Encrypt including its newer Root YE / YR, SSL.com,
+  Sectigo) and the host name. The
   certificate's dates are checked once the clock is set. A failed check sends
   nothing. Redirects are not followed. ntfy is not affected.
 - A ring is retried every 3 s and a status event every 10 s for 2 minutes, then
@@ -630,7 +633,10 @@ test the crew path after changing the ntfy token.
   the hub on turn the hub part off, and say so on ntfy STATUS and the status
   page. Provision `hub_key` again to turn it back on.
 - Status page and `/status.json` (`hub`): on/off, last accepted, last error,
-  failures, waiting, task stack headroom and internal heap.
+  failures, waiting and task stack headroom.
+- With or without a hub key, `/status.json` has `heap_internal` and
+  `heap_internal_block`, and the ntfy heartbeat ends with the same two figures
+  (what TLS can use; check them before storing a key).
 
 Host tests:
 `c++ -std=c++17 -o /tmp/thub tools/test_hub_core.cpp && /tmp/thub`

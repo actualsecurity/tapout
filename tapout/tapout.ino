@@ -491,6 +491,7 @@ static bool hubProvisionFields();
 static String hubWebSummary();
 static void hubStatusJson();
 static const char* hubProvisionError = nullptr;
+static const char* hubProvisionNote  = nullptr;
 static bool     hubRestartWaiting = false, hubRestartViaNtfy = false;  // restart report offered to the hub
 static bool     hubCrashWaiting   = false, hubCrashViaNtfy   = false;  // crash report offered to the hub
 static uint32_t restartTryMs = 0, crashTryMs = 0;                       // report attempt throttles
@@ -1247,7 +1248,8 @@ static void handleRoot() {
   row(F("Last reset"),    String(gResetReason));
   {
     uint32_t since = now - lastHeartbeatMs;
-    uint32_t until = (since >= HEARTBEAT_MS) ? 0 : (HEARTBEAT_MS - since);
+    const uint32_t period = hubHeartbeatCovers() ? HUB_NTFY_HB_COVERED_MS : HEARTBEAT_MS;
+    uint32_t until = (since >= period) ? 0 : (period - since);
     row(F("Heartbeat"),   String(F("last ")) + fmtDuration(since) +
                           F(" ago, next in ") + fmtDuration(until));
   }
@@ -1334,7 +1336,7 @@ static void handleStatusJson() {
   server.sendContent(String(F(",\"heartbeat_ms_ago\":")) + String(now - lastHeartbeatMs));
   server.sendContent(String(F(",\"heartbeat_seq\":")) + String((unsigned long)heartbeatSeq));
   server.sendContent(String(F(",\"heartbeat_topic\":\"")) + (hbDedicated() ? "dedicated" : "status") + "\"");
-  server.sendContent(String(F(",\"heartbeat_period_s\":")) + String((unsigned long)(HEARTBEAT_MS / 1000)));
+  server.sendContent(String(F(",\"heartbeat_period_s\":")) + String((unsigned long)((hubHeartbeatCovers() ? HUB_NTFY_HB_COVERED_MS : HEARTBEAT_MS) / 1000)));
   server.sendContent(String(F(",\"real_calls_delivered\":")) + String((unsigned long)realCallsDelivered));
 
   // TLS-readiness telemetry: the largest CONTIGUOUS free block is the predictive
@@ -1346,6 +1348,11 @@ static void handleStatusJson() {
   server.sendContent(String(F(",\"largest_free_block\":")) + String((unsigned long)largest));
   server.sendContent(String(F(",\"min_free_heap\":")) + String((unsigned long)esp_get_minimum_free_heap_size()));
   server.sendContent(String(F(",\"tls_ready\":")) + (frag ? "false" : "true"));
+  // INTERNAL RAM only (what TLS can use; the figures above include PSRAM).
+  server.sendContent(String(F(",\"heap_internal\":"))
+                     + String((unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
+  server.sendContent(String(F(",\"heap_internal_block\":"))
+                     + String((unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
 
   // Single machine-checkable verdict + fault list. An external monitor can alarm
   // on healthy==false OR on this page going unreachable.
@@ -1703,9 +1710,10 @@ static void startSetupPortal() {
   server.on("/",     HTTP_GET,  handleSetupForm);
   server.on("/save", HTTP_POST, [](){
     provisionFromArgs();
-    server.send(200, "text/plain", hubProvisionError
-                ? String(F("Saved, except: ")) + hubProvisionError + F(". Rebooting...\n")
-                : String(F("Saved. Rebooting...\n")));
+    String out = hubProvisionError ? String(F("Saved, except: ")) + hubProvisionError + F(".")
+                                   : String(F("Saved."));
+    if (hubProvisionNote) { out += ' '; out += hubProvisionNote; out += '.'; }
+    server.send(200, "text/plain", out + F(" Rebooting...\n"));
     noteReboot("setup portal: new settings saved");
     delay(300);
     ESP.restart();
@@ -3236,15 +3244,42 @@ static bool hubStoreField(const char* arg, size_t maxLen, bool isUrl) {
   return true;
 }
 
+static bool hubSupplied(const char* arg, size_t maxLen) {
+  return server.hasArg(arg) && hubHeaderValueOk(server.arg(arg).c_str(), maxLen);
+}
+
+// A new hub_url removes the stored key and Access values this request does not
+// replace, BEFORE the url is written (a power cut between cannot pair them).
+static bool hubDropCredsForNewUrl() {
+  if (!server.hasArg("hub_url")) return false;
+  const String v = server.arg("hub_url");
+  HubUrl u;
+  if (v.length() && (v.length() > 239 || !hubParseUrl(v.c_str(), &u))) return false;   // refused: nothing changes
+  char old[240] = "";
+  if (cfg.isKey("hub_url")) cfg.getString("hub_url", old, sizeof(old));
+  const uint8_t drop = hubCredsToDrop(old, v.c_str(),
+                                      hubSupplied("hub_key", sizeof(HubConfig::key) - 1),
+                                      hubSupplied("hub_cf_id", sizeof(HubConfig::cfId) - 1),
+                                      hubSupplied("hub_cf_secret", sizeof(HubConfig::cfSecret) - 1));
+  bool removed = false;
+  if ((drop & HUB_DROP_KEY)       && cfg.isKey("hub_key"))       { cfg.remove("hub_key");       removed = true; }
+  if ((drop & HUB_DROP_CF_ID)     && cfg.isKey("hub_cf_id"))     { cfg.remove("hub_cf_id");     removed = true; }
+  if ((drop & HUB_DROP_CF_SECRET) && cfg.isKey("hub_cf_secret")) { cfg.remove("hub_cf_secret"); removed = true; }
+  if (removed) hubProvisionNote = "hub_url changed: the stored hub key and Access values not sent with it "
+                                  "were removed; send them again";
+  return removed;
+}
+
 // Part of provisionFromArgs(); cfg is open read-write. true = something changed.
 static bool hubProvisionFields() {
   hubProvisionError = nullptr;
+  hubProvisionNote  = nullptr;
   if (server.hasArg("hub_clear") && server.arg("hub_clear") == "1") {
     static const char* const keys[] = { "hub_url", "hub_key", "hub_cf_id", "hub_cf_secret", "hub_tripped" };
     for (const char* k : keys) if (cfg.isKey(k)) cfg.remove(k);
     return true;
   }
-  bool changed = false;
+  bool changed = hubDropCredsForNewUrl();
   changed |= hubStoreField("hub_url", 239, true);
   const bool keyChanged = hubStoreField("hub_key", sizeof(HubConfig::key) - 1, false);
   changed |= keyChanged;
@@ -3360,9 +3395,7 @@ static void hubStatusJson() {
                        + (v.everTaken ? String((unsigned long)v.takenAgoS * 1000UL) : String(F("null"))));
     server.sendContent(String(F(",\"last_error\":\"")) + err + F("\",\"failed\":") + String((unsigned long)v.failed)
                        + F(",\"dropped\":") + String((unsigned long)v.dropped) + F(",\"waiting\":") + String(v.waiting));
-    server.sendContent(String(F(",\"task_stack_free\":")) + String((unsigned long)hubStackFree)
-                       + F(",\"heap_internal\":") + String((unsigned long)hubHeapFree)
-                       + F(",\"heap_internal_block\":") + String((unsigned long)hubHeapBlock));
+    server.sendContent(String(F(",\"task_stack_free\":")) + String((unsigned long)hubStackFree));
   }
   server.sendContent(F("}"));
 }
@@ -3494,9 +3527,10 @@ void setup() {
   server.on("/provision",   HTTP_POST, [](){
     if (!requireAuth()) return;               // fail-closed on CHANGE-ME web_pass
     provisionFromArgs();
-    if (hubProvisionError) server.send(200, "application/json",
-                                       String(F("{\"ok\":true,\"hub_error\":\"")) + hubProvisionError + "\"}");
-    else server.send(200, "application/json", "{\"ok\":true}");
+    String out = F("{\"ok\":true");
+    if (hubProvisionError) { out += F(",\"hub_error\":\""); out += hubProvisionError; out += '"'; }
+    if (hubProvisionNote)  { out += F(",\"hub_note\":\"");  out += hubProvisionNote;  out += '"'; }
+    server.send(200, "application/json", out + "}");
     if (server.arg("reboot") == "1") {                 // reuse deferred reboot
       strncpy(pendingRebootWhy, "settings changed via /provision", sizeof(pendingRebootWhy) - 1);
       pendingRebootMs = millis() + 600;
@@ -3855,12 +3889,15 @@ static void triggerRingPipeline(bool simulated) {
 static void handleHeartbeat() {
   if (lastHeartbeatMs && millis() - lastHeartbeatMs < HEARTBEAT_MS) return;
   if (WiFi.status() != WL_CONNECTED || callPending) return;   // never ahead of a crew alert
-  if (hubHeartbeatCovers()) return;   // the hub is taking heartbeats; the due time is kept, so ntfy resumes at once if it stops
+  // While the hub takes heartbeats this one goes once a day. A skip keeps the due
+  // time, so the normal schedule resumes at once if the hub stops taking them.
+  const bool covered = hubHeartbeatCovers();
+  if (hubNtfyHeartbeatSkip(covered, lastHeartbeatMs, millis())) return;
   lastHeartbeatMs = millis();
   heartbeatSeq++;               // monotonic -> a gap reveals a missed beat
   const bool dedicated = hbDedicated();
   uint32_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-  char msg[320];
+  char msg[512];
   if (dedicated) {
     // Compact 1-min beat: enough to see health trends when you do look.
     snprintf(msg, sizeof(msg),
@@ -3882,6 +3919,13 @@ static void handleHeartbeat() {
              (unsigned)ESP.getFreeHeap(), (unsigned)largest, (unsigned)esp_get_minimum_free_heap_size(),
              (int)WiFi.RSSI(), (unsigned)wifiDrops);
   }
+  // Added at the END only (the hub parses the text above). INTERNAL RAM is what
+  // TLS can use; the figures above include PSRAM.
+  const size_t used = strlen(msg);
+  snprintf(msg + used, sizeof(msg) - used, " Internal RAM free %u B, largest internal block %u B.%s",
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+           covered ? " Daily while the sizeup hub takes heartbeats." : "");
   // Health check, not a log: sent live or not at all (never queued/resent late).
   sendNtfy(dedicated ? C.ntfyHb.c_str() : C.ntfyStatus.c_str(), "Tapout heartbeat",
            msg, "min", "green_heart");
