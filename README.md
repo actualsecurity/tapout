@@ -263,21 +263,38 @@ cannot push firmware without that private key. Trust is anchored by the signatur
 thing the IoT VLAN reliably allows).
 
 **RAIL B — Health-gated auto-rollback.** A freshly flashed image boots in
-`ESP_OTA_IMG_PENDING_VERIFY`. `otaCheckProbationOnBoot()` (early in `setup()`)
-detects this and starts a ~60 s trial. `otaServiceProbation()` (in `loop()`,
-after ring handling) requires **WiFi up AND able to reach ntfy** within the
-window:
-- healthy → `esp_ota_mark_app_valid_cancel_rollback()` commits the image and
-  posts "OTA committed" to STATUS;
-- not healthy in time → `esp_ota_mark_app_invalid_rollback_and_reboot()`
-  **automatically reverts** to the previous good slot and posts "OTA ROLLBACK".
+`ESP_OTA_IMG_PENDING_VERIFY`. `otaCheckProbationOnBoot()` (first thing in
+`setup()`) starts a ~60 s trial. `otaServiceProbation()` (in `loop()`) commits
+only when, within the window:
+- the 5 ms ring sampler is ticking and the detector is **armed**,
+- internal RAM is enough for the crew page's TLS (50 KB free, 17 KB in one block),
+- **WiFi is up and ntfy answers**.
 
-The health gate deliberately excludes NTP/web/mDNS so a genuinely working image
-can never false-revert. **Belt-and-suspenders:** if a bad image hangs *before*
-probation runs, the bootloader/task watchdog resets it while still
-PENDING_VERIFY and the bootloader auto-reverts. The old slot is never erased, so
-re-rollback always remains possible. A bad auto-update can never take the alerter
-offline or brick it.
+Otherwise it goes back to the previous image and says which of these failed. A
+call during the trial is paged first and does not cause a rollback by itself (it
+delays one by up to 2 min). A ring line stuck active stops the detector arming,
+so it also sends the device back.
+
+**A version that failed is not fetched again.** At the start of its trial the new
+image records its own version in `ota_failed_ver`; only the commit removes it.
+So a crash or a **power cut inside those 60 s** also leaves that version marked:
+the old image keeps running, and the update needs a **new version number**.
+This also works for an update from v2.0.18. `/reboot` and new settings wait until
+the trial is over.
+
+**RAIL C — Crash watch after the commit.** For the first 24 h of running since a
+pulled update was committed, the device counts unexpected restarts (panic or
+watchdog; never power loss, brownout or an asked-for restart) that happen within
+30 min of starting. At the third, it records the version as failed, marks its own
+slot invalid and boots the previous one, once; the two can never swap back and
+forth. It does so only if the other slot holds a committed, different image. A
+saved, undelivered call gets one start in which to be paged; if that start
+crashes too, the older image takes it over (the call stays in NVS). The image that
+comes up reports the reason in its restart message on STATUS ("Tapout went back
+to …: v… crashed 3 times"; v2.0.18 sends it at low priority, plus its crash
+report at high). An image too broken to reach `setup()` after its commit is not
+covered. A serial or ArduinoOTA flash is not watched. Decisions:
+`tapout/ota_guard.h`; test: `c++ -std=c++17 -o /tmp/tog tools/test_ota_guard.cpp && /tmp/tog`.
 
 **No update during a call.** Ring handling runs first every loop; `otaSafeToStart()`
 refuses while a call is latched/in-flight or the line is active, and the download

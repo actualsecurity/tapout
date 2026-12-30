@@ -106,6 +106,7 @@
 #include "ring_detect.h"    // ring-PATTERN detector (rejects boot/replug/brownout blips)
 #include <mbedtls/x509_crt.h>  // hub only: the server certificate's dates
 #include <lwip/netdb.h>     // hub only: thread-safe name lookup
+#include "ota_guard.h"
 #include "hub_core.h"       // sizeup hub: every decision (host-tested)
 #include "hub_roots.h"      // sizeup hub: the public roots its certificate must chain to
 
@@ -315,6 +316,7 @@ static RingDet      ringDet          = {};  // ring-pattern detector (ring_detec
 static portMUX_TYPE ringMux          = portMUX_INITIALIZER_UNLOCKED;
 static esp_timer_handle_t ringTimer  = nullptr;
 static bool         ringTimerOk      = false;   // false => loop() samples inline (fallback)
+static volatile uint32_t ringTicks   = 0;       // timer samples taken (the update trial looks at it)
 static bool         idleSinceAlert   = true;    // line idle >= RING_REARM_IDLE_MS since the last page (=> next pattern is a NEW call)
 static uint32_t     ringPagesPending = 0;       // confirmed NEW calls not yet handed to the alert pipeline
 static uint32_t     ringPageAtMs     = 0;       // millis() the newest one was confirmed
@@ -531,6 +533,10 @@ enum OtaState { PULL_OTA_IDLE, PULL_OTA_DOWNLOADING, PULL_OTA_PENDING_REBOOT };
 static OtaState  otaState        = PULL_OTA_IDLE;
 static uint32_t  lastOtaCheckMs  = 0;        // throttles otaCheckManifest()
 static bool      g_onProbation   = false;    // booted into a freshly-flashed image on trial
+static OtaWatch  otaWatch;                   // crash watch over a committed pulled update (ota_guard.h)
+static bool      otaWatchOn      = false;
+static bool      otaSwitchDue    = false;    // go back once the saved call is dealt with
+static uint32_t  otaWatchRanMs   = 0;
 static uint32_t  trialDeadlineMs = 0;        // millis() by which the new image must prove healthy
 static char      otaPendingVer[16] = {0};    // version we are staging / on trial (for status.json)
 // OTA poll visibility: last poll outcome (shown on /status.json; survives the throttle)
@@ -628,6 +634,9 @@ static void handleSetupForm();
 static void provisionFromArgs();
 static void otaCheckProbationOnBoot();
 static void otaServiceProbation();
+static void otaWatchAtBoot();
+static void otaWatchService();
+static void otaWatchBegin();
 static void otaCheckManifest();
 static bool otaDownloadAndFlash(const String& url, size_t totalSize);
 static bool otaEnabledAndSafe();
@@ -1820,6 +1829,7 @@ static bool otaEnabledAndSafe() {
 // UNDEFINED/PENDING image that could not serve as a fallback.
 static bool otaSafeToStart() {
   if (otaState != PULL_OTA_IDLE) return false;                         // already staged, waiting to reboot
+  if (otaSwitchDue) return false;                                      // the other slot is the way back
   if (callPending) return false;                                       // a call is latched/in-flight
   if (digitalRead(RING_PIN) == LOW) return false;                      // line active right now
   { uint32_t act = lastRingActiveMs;   // read BEFORE millis(): the 5 ms sampler may update it concurrently
@@ -1980,6 +1990,7 @@ static bool otaDownloadAndFlash(const String& url, size_t totalSize /* firmware 
   cfg.begin("fhacfg", false);
   cfg.putBool("ota_pending", true);
   cfg.putString("ota_pend_ver", otaPendingVer);
+  cfg.putString("ota_prev_ver", FW_VERSION);          // what the new image would go back to
   cfg.end();
   otaState = PULL_OTA_PENDING_REBOOT;
   logStatusDirect("OTA staged",
@@ -2166,6 +2177,13 @@ static void otaCheckProbationOnBoot() {
   if (stOk && st == ESP_OTA_IMG_PENDING_VERIFY) {
     g_onProbation   = true;
     trialDeadlineMs = millis() + 60000;     // 60 s to prove health
+    // Before anything new can crash: this version counts as failed until the
+    // trial passes (the commit removes it). If the boot loader puts the old
+    // image back, that image will not fetch this version again.
+    Preferences pf;
+    pf.begin("fhacfg", false);
+    pf.putString("ota_failed_ver", FW_VERSION);
+    pf.end();
     Serial.println(F("[ota] booted PENDING_VERIFY -- on 60s health probation"));
     return;
   }
@@ -2187,7 +2205,8 @@ static void otaCheckProbationOnBoot() {
   esp_ota_mark_app_valid_cancel_rollback();
 }
 
-// RAIL B part 2: while on probation, COMMIT once healthy (WiFi + reach ntfy), or
+// RAIL B part 2: while on probation, COMMIT once healthy (ring sampler ticking,
+// detector armed, internal memory for TLS, WiFi + reach ntfy), or
 // ROLL BACK to the previous good image once the 60 s deadline passes. Health
 // deliberately excludes NTP/web/mDNS so a perfectly good image can never
 // false-revert just because an optional subsystem is degraded.
@@ -2203,19 +2222,29 @@ static void otaServiceProbation() {
   // and after the probe so a ring is sampled around the one blocking call.
   static const uint32_t PROBE_INTERVAL_MS = 5000;
   static uint32_t lastProbeMs = 0;
+  static uint32_t lastTicks = 0;
+  static uint8_t  fault = OTA_TRIAL_NTFY;        // why it is not healthy (yet)
 
   if (WiFi.status() != WL_CONNECTED) {
     // Not even WiFi yet -- cheap, non-blocking. Fall through to the deadline check.
   } else if (lastProbeMs == 0 || (millis() - lastProbeMs) >= PROBE_INTERVAL_MS) {
     lastProbeMs = millis();
     handleRing();                                   // sample the line right before the blocking GET
-    bool healthy = httpGetBounded(C.ntfyCall.c_str());
+    const uint32_t ticks = ringTicks;
+    fault = otaTrialLocal(ringTimerOk, ticks - lastTicks, ringDet.armed,
+                          heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                          heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    lastTicks = ticks;
+    bool healthy = fault == OTA_TRIAL_OK;
+    if (healthy && !httpGetBounded(C.ntfyCall.c_str())) { healthy = false; fault = OTA_TRIAL_NTFY; }
     handleRing();                                   // and right after it returns
     if (healthy) {
+      otaWatchBegin();                              // recorded BEFORE the commit (crash watch)
       esp_ota_mark_app_valid_cancel_rollback();     // COMMIT -> VALID
       g_onProbation = false;
       cfg.begin("fhacfg", false);
       cfg.putBool("ota_pending", false);
+      cfg.remove("ota_prev_ver");
       cfg.remove("ota_failed_ver");                 // this version proved healthy -> clear any stale marker
       cfg.end();
       C.otaFailedVer = "";
@@ -2233,11 +2262,12 @@ static void otaServiceProbation() {
     }
   }
 
-  if ((int32_t)(millis() - trialDeadlineMs) >= 0) {
+  const int32_t past = (int32_t)(millis() - trialDeadlineMs);
+  if (past >= 0) {
     // A real call confirmed/in flight: hold the rollback so the restart doesn't wipe
-    // it -- but only briefly. This image failed because it can't reach ntfy, so the
-    // call may never deliver from here; after 2 min, roll back regardless.
-    if ((int32_t)(millis() - trialDeadlineMs) < 120000 && realCallInFlight()) return;
+    // it -- but only briefly. A failed image may never deliver it, so after 2 min
+    // roll back regardless (the saved call is paged by the old image).
+    if (otaTrialStep(false, past, past < OTA_TRIAL_CALL_HOLD_MS && realCallInFlight()) != OTA_TRIAL_ROLLBACK) return;
     Serial.println(F("[ota] probation FAILED -- rolling back"));
     // Remember THIS version (the trial image's own FW_VERSION) as failed BEFORE we
     // revert, so the rolled-back old image refuses to re-stage it next interval and
@@ -2246,8 +2276,8 @@ static void otaServiceProbation() {
     cfg.putString("ota_failed_ver", FW_VERSION);
     cfg.end();
     logStatusDirect("OTA rolled back",
-             (String("Firmware v") + FW_VERSION + " FAILED its 60s health trial "
-              "(WiFi/ntfy unreachable) -- auto-reverted to the previous good image.").c_str(),
+             (String("Firmware v") + FW_VERSION + " FAILED its 60s health trial ("
+              + otaTrialFaultText(fault) + ") -- auto-reverted to the previous good image.").c_str(),
              "high", "warning");
     {
       char why[72];
@@ -2269,6 +2299,122 @@ static void otaServiceProbation() {
              "this image and committed it. Reflash over serial if it stays unhealthy.", FW_VERSION, (unsigned)rb);
     logStatusDirect("OTA rollback FAILED", m, "high", "warning");
   }
+}
+
+// ---- RAIL C: crash watch over a committed pulled update (ota_guard.h) ---
+static void otaWatchSave() {
+  Preferences p;
+  p.begin("fhabox", false);
+  if (otaWatchOn) p.putBytes("watch", &otaWatch, sizeof(otaWatch));
+  else if (p.isKey("watch")) p.remove("watch");
+  p.end();
+}
+
+// The trial passed.
+static void otaWatchBegin() {
+  char prev[16] = "";
+  Preferences p;
+  p.begin("fhacfg", true);
+  if (p.isKey("ota_prev_ver")) p.getString("ota_prev_ver", prev, sizeof(prev));
+  p.end();
+  otaWatchStart(otaWatch, FW_VERSION, prev);
+  otaWatchOn = true;
+  otaWatchRanMs = millis();
+  otaWatchSave();
+}
+
+// Is there a committed, intact, different image in the other slot?
+static bool otaOtherSlotUsable() {
+  const esp_partition_t* run   = esp_ota_get_running_partition();
+  const esp_partition_t* other = esp_ota_get_next_update_partition(nullptr);
+  esp_ota_img_states_t st;
+  esp_app_desc_t mine, theirs;
+  char failed[16] = "";
+  Preferences p;
+  p.begin("fhacfg", true);
+  if (p.isKey("ota_failed_ver")) p.getString("ota_failed_ver", failed, sizeof(failed));
+  p.end();
+  const bool bootable = run && other && run != other
+      && esp_ota_get_state_partition(other, &st) == ESP_OK && st == ESP_OTA_IMG_VALID
+      && esp_ota_get_partition_description(run, &mine) == ESP_OK
+      && esp_ota_get_partition_description(other, &theirs) == ESP_OK
+      && esp_ota_check_rollback_is_possible();
+  return otaCanSwitch(otaWatch, FW_VERSION, failed, bootable,
+                      bootable && memcmp(mine.app_elf_sha256, theirs.app_elf_sha256, sizeof(mine.app_elf_sha256)) == 0);
+}
+
+// Boot the other slot and mark this image invalid. Does not return on success.
+// A saved call stays in NVS, as over any restart. The reason is left for the
+// image that comes up: its restart report says it (v2.0.18 does that too).
+static void otaSwitchBack(bool boxReady) {
+  Preferences p;
+  p.begin("fhacfg", false);
+  p.putString("ota_failed_ver", FW_VERSION);          // first: never fetched again
+  p.end();
+  otaWatch.switched = 1;                              // once
+  otaWatchSeal(otaWatch);
+  otaWatchSave();
+  char why[96];
+  snprintf(why, sizeof(why), "Tapout went back to %s%s: v%s crashed %u times",
+           otaWatch.prev[0] ? "v" : "the previous version", otaWatch.prev, FW_VERSION, (unsigned)otaWatch.count);
+  if (boxReady) noteReboot(why);
+  else {
+    p.begin("fhabox", false);
+    p.putString("why", why);
+    p.putUInt("why_boot", bootCount);
+    p.end();
+  }
+  delay(100);
+  const esp_err_t rb = esp_ota_mark_app_invalid_rollback_and_reboot();
+  p.begin("fhabox", false);                           // refused: still running
+  p.remove("why");
+  p.remove("why_boot");
+  p.end();
+  char m[120];
+  snprintf(m, sizeof(m), "v%s crashed repeatedly, but going back was refused (esp_err 0x%x). Still running it.",
+           FW_VERSION, (unsigned)rb);
+  logStatusDirect("OTA rollback FAILED", m, "high", "warning");
+}
+
+// Top of setup(), before anything that could crash: count, and go back if due.
+static void otaWatchAtBoot() {
+  Preferences p;
+  p.begin("fhabox", true);
+  const bool have = p.isKey("watch");
+  const bool read = have && p.getBytes("watch", &otaWatch, sizeof(otaWatch)) == sizeof(otaWatch);
+  const bool savedCall = p.getUInt("pcall", 0) != 0;
+  p.end();
+  if (!have) return;
+  const bool unexpected = bootReason == ESP_RST_PANIC || bootReason == ESP_RST_TASK_WDT
+                       || bootReason == ESP_RST_INT_WDT || bootReason == ESP_RST_WDT
+                       || bootReason == ESP_RST_CPU_LOCKUP;    // never power, brownout or an asked-for restart
+  otaWatchOn = read && otaWatchBoot(otaWatch, FW_VERSION, g_onProbation, unexpected);
+  otaWatchSave();
+  if (!otaWatchOn || g_onProbation || !otaWatchDue(otaWatch)) return;
+  switch (otaSwitchAtBoot(otaWatch, otaOtherSlotUsable(), savedCall)) {
+    case OTA_SWITCH_NOW:        otaSwitchBack(false); break;
+    case OTA_SWITCH_AFTER_CALL: otaSwitchDue = true;  break;
+    default: break;
+  }
+}
+
+static void otaWatchService() {
+  static uint32_t lastMs = 0;
+  if (!otaWatchOn || millis() - lastMs < 10000) return;
+  lastMs = millis();
+  // Never while a call is saved and not yet dealt with, confirmed or in flight.
+  if (otaSwitchDue && !(savedCallEpoch && !savedCallChecked) && !realCallInFlight() && !callPending) {
+    otaSwitchDue = false;
+    otaSwitchBack(true);
+  }
+  uint32_t add = 0;
+  if (millis() - otaWatchRanMs >= 10UL * 60UL * 1000UL) {
+    add = (millis() - otaWatchRanMs) / 1000;
+    otaWatchRanMs = millis();
+  }
+  if (!otaWatchRun(otaWatch, millis() / 1000, add)) return;
+  if (otaWatchOver(otaWatch)) otaWatchOn = false;     // 24 h of running: proven
+  otaWatchSave();
 }
 
 // ==================== BLACK BOX + SELF-HEAL (v2.0.10) ==================
@@ -2587,6 +2733,7 @@ static void serviceRestartReport() {
   bool unexpected = true;
   const char* cause;
   if (rebootWhy[0]) { cause = "requested restart"; unexpected = false; }
+  if (strstr(rebootWhy, "went back to")) { cause = "crash fall-back"; unexpected = true; }   // high priority
   else switch (bootReason) {
     case ESP_RST_POWERON:    cause = "POWER LOSS: it was unplugged, power-cycled, the reset button was pressed, or the supply cut out"; break;
     case ESP_RST_BROWNOUT:   cause = "BROWNOUT: the power supply sagged too low (check the USB supply/cable)"; break;
@@ -3407,6 +3554,11 @@ void setup() {
   Serial.println();
   Serial.println(F("[boot] Tapout starting..."));
 
+  // ---- RAIL B: if we just booted a freshly-flashed image, start the 60 s
+  //      health trial NOW and mark this version failed until it passes. FIRST,
+  //      so that nothing newer than this can crash before it is recorded. ----
+  otaCheckProbationOnBoot();
+
   // ---- Boot diagnostics: reset reason + persistent boot counter ----------
   bootReason   = esp_reset_reason();
   gResetReason = resetReasonToStr(bootReason);
@@ -3418,6 +3570,9 @@ void setup() {
   Serial.printf("[boot] boot #%lu, last reset: %s\n",
                 (unsigned long)bootCount, gResetReason);
 
+  // ---- RAIL C: a committed update that keeps crashing goes back ----------
+  otaWatchAtBoot();
+
   // ---- Persistent ring log (restore history across reboot/brownout) ------
   loadRingLog();
 
@@ -3427,10 +3582,6 @@ void setup() {
   // ---- Runtime config from NVS (secrets live here, not in the image) -----
   loadConfig();
   applyRingConfig();            // ring mode / min length from NVS (before the sampler starts)
-
-  // ---- RAIL B: if we just booted a freshly-flashed image, start the 60 s
-  //      health-probation clock NOW (committed/rolled-back later in loop). ---
-  otaCheckProbationOnBoot();
 
   // RGB LED
   pinMode(LED_RED, OUTPUT);
@@ -3618,6 +3769,7 @@ void loop() {
 
   // ---- RAIL B: commit or roll back a freshly-flashed image on probation ----
   otaServiceProbation();        // no-op unless we booted PENDING_VERIFY
+  otaWatchService();            // crash watch after an update (no-op otherwise)
 
   // ---- Signed pull-OTA scheduler: check the GitHub manifest on a cadence ----
   // Gated by otaEnabledAndSafe() (enabled + provisioned + real signing key) AND
@@ -3638,6 +3790,7 @@ void loop() {
   // Deferred reboot (/reboot, OTA staged) -- lets the HTTP reply flush first.
   if (pendingRebootMs && (int32_t)(millis() - pendingRebootMs) >= 0
       && !realCallInFlight()                   // hold while a real call is confirmed / being delivered
+      && !g_onProbation                        // a restart during the trial would count as a failed update
       && !hubFlushForRestart()) {              // one send first; the call is checked again after it
     Serial.println(F("[web] reboot requested"));
     noteReboot(pendingRebootWhy);
@@ -3735,7 +3888,7 @@ static void ringSample() {
   portEXIT_CRITICAL(&ringMux);
 }
 
-static void ringTimerCb(void*) { ringSample(); }
+static void ringTimerCb(void*) { ringSample(); ringTicks = ringTicks + 1; }
 
 // Push the configured ring mode / threshold into the detector (live; under the
 // sampler's lock so a mode change can't land mid-step).
