@@ -192,6 +192,32 @@ static void testAnswer() {
   check("dates: not yet valid", !hubCertDatesOk((uint32_t)nb - 2 * 86400, nb, na));
   check("dates: clock unset -> chain and name checks only", hubCertDatesOk(0, nb, na));
 
+  // as the sketch reads it: in pieces, into 8 KB, headers dropped when complete
+  auto feed = [](const std::string& resp, size_t piece, size_t* kept) {
+    static char buf[8192];
+    size_t got = 0;
+    for (size_t at = 0; at < resp.size() && got < sizeof(buf) - 1; ) {
+      const size_t take = std::min(std::min(piece, resp.size() - at), sizeof(buf) - 1 - got);
+      memcpy(buf + got, resp.data() + at, take);
+      at += take;
+      got = hubDropHeaders(buf, got + take);
+      if (hubHttpStatus(buf, got) == 200 && hubAnswerOk(buf, got, "ab-1")) { if (kept) *kept = got; return true; }
+    }
+    return false;
+  };
+  const std::string cookie = "Set-Cookie: x=" + std::string(5000, 'c') + "\r\n";
+  const std::string body200 = "{\"ok\":true,\"id\":\"ab-1\"}";
+  const std::string big = "HTTP/1.1 200 OK\r\n" + cookie + "Server: x\r\n\r\n" + body200;
+  size_t kept = 0;
+  check("answer: 5 KB of headers", feed(big, 512, &kept) && kept < 100);
+  const std::string huge = "HTTP/1.1 200 OK\r\n" + cookie + "\r\n" + std::string(4000, ' ') + body200;
+  check("answer: the dropped headers make room for the body", feed(huge, 512, nullptr));
+  bool cut = true;
+  for (size_t piece = 1; piece <= ok.size(); piece++) cut = cut && feed(ok, piece, nullptr);
+  check("answer: ok and id cut across reads", cut);
+  char red[] = "HTTP/1.1 302 Found\r\nA: b\r\n\r\nx";
+  check("answer: only a 200 loses its headers", hubDropHeaders(red, strlen(red)) == strlen(red));
+
   int certs = 0;
   for (const char* p = HUB_ROOT_CAS; (p = strstr(p, "-----BEGIN CERTIFICATE-----")); p++) certs++;
   check("roots: 10 pinned", certs == 10);
@@ -331,11 +357,25 @@ static void testQueue() {
   check("hb: fresh after", hubHeartbeatFresh(Q, 10 + HUB_HB_FRESH_MS - 1) && !hubHeartbeatFresh(Q, 10 + HUB_HB_FRESH_MS));
   check("hb: nothing to hand back", hubTake(Q, 100000, false, false, &OUT, &kind) == HUB_NOTHING);
 
-  // ring taken -> remembered; a test ring is not
-  hubInit(Q, 1);
-  ring.epoch = 1234; hubOffer(Q, ring, HUB_K_RING, 0); attempt(Q, up(), 200, 0);
-  HubEvent tr = ring; tr.test = true; tr.epoch = 999; hubOffer(Q, tr, HUB_K_RING, 0); attempt(Q, up(), 200, 0);
-  check("ring: taken epoch kept for the restart case", Q.ringTakenEpoch == 1234);
+  // a restart: what still owes ntfy goes out once, together
+  { char bye[3500]; bool high = true;
+    hubInit(Q, 1);
+    check("restart: nothing owed, nothing sent", hubDrainOwed(Q, bye, sizeof(bye), &high) == 0 && !high && !bye[0]);
+    HubEvent a = mkEvent(HUB_NOTE, "OTA skipped", "one"), b = mkEvent(HUB_FAULT, "Low memory", "two");
+    hubCopy(b.prio, sizeof(b.prio), "high");
+    hubOffer(Q, a, HUB_K_LOG, 0); attempt(Q, up(), 200, 0);            // the hub has this one
+    hubOffer(Q, a, HUB_K_LOG, 0); hubOffer(Q, b, HUB_K_LOG, 0);
+    hubOffer(Q, hb, HUB_K_HEARTBEAT, 0); hubOffer(Q, b, HUB_K_CRASH, 0); hubOffer(Q, ring, HUB_K_RING, 0);
+    HubCond c = up(); c.hold = true;
+    check("restart: held by the OTA, not handed back yet", hubPick(Q, c, 12000) < 0
+          && hubDrainOwed(Q, bye, sizeof(bye), &high) == 2);
+    check("restart: oldest first, high if any", high && !strcmp(bye, "OTA skipped: one\nLow memory: two"));
+    check("restart: only once", hubDrainOwed(Q, bye, sizeof(bye), &high) == 0);
+    hubInit(Q, 1);
+    for (int i = 0; i < HUB_STATUS_SLOTS; i++) hubOffer(Q, mkEvent(HUB_NOTE, "t", std::string(1000, 'x').c_str()), HUB_K_LOG, 0);
+    check("restart: a long list is cut to the buffer", hubDrainOwed(Q, bye, sizeof(bye), &high) == HUB_STATUS_SLOTS
+          && strlen(bye) == sizeof(bye) - 1);
+  }
 
   // heap
   check("heap: enough", hubHeapOk(HUB_MIN_FREE_HEAP, HUB_MIN_HEAP_BLOCK));
@@ -587,6 +627,9 @@ static void testSketch() {
     }
   }
   check("sketch: titles were found", titles >= 22);
+  for (const char* t : {"OTA update found", "OTA check (manual)", "Undelivered call before restart"})
+    check(std::string("sketch: goes straight to ntfy: ") + t,
+          src.find(std::string("logStatusDirect(\"") + t + "\"") != std::string::npos);
 }
 
 int main() {

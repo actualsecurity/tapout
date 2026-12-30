@@ -634,6 +634,8 @@ The dead-man check-in is unchanged. An accepted status message is one the hub an
   page. Provision `hub_key` again to turn it back on.
 - Status page and `/status.json` (`hub`): on/off, last accepted, last error,
   failures, waiting and task stack headroom.
+- Before a requested restart (`/reboot`, new settings, an update), status
+  messages the hub has not taken yet go to ntfy together, in one send.
 - With or without a hub key, `/status.json` has `heap_internal` and
   `heap_internal_block`, and the ntfy heartbeat ends with the same two figures
   (what TLS can use; check them before storing a key).

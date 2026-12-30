@@ -492,6 +492,7 @@ static String hubWebSummary();
 static void hubStatusJson();
 static const char* hubProvisionError = nullptr;
 static const char* hubProvisionNote  = nullptr;
+static bool hubFlushForRestart();
 static bool     hubRestartWaiting = false, hubRestartViaNtfy = false;  // restart report offered to the hub
 static bool     hubCrashWaiting   = false, hubCrashViaNtfy   = false;  // crash report offered to the hub
 static uint32_t restartTryMs = 0, crashTryMs = 0;                       // report attempt throttles
@@ -2059,7 +2060,7 @@ static void otaCheckManifest() {
   otaPendingVer[sizeof(otaPendingVer) - 1] = 0;
   char m[110]; snprintf(m, sizeof(m), "v%s found (running v%s) -- downloading the signed image...", ver.c_str(), FW_VERSION);
   otaNote(m);
-  logStatus("OTA update found", m, "default", "arrow_down");
+  logStatusDirect("OTA update found", m, "default", "arrow_down");
   if (!otaDownloadAndFlash(url, sz)) {     // returns ONLY on failure (success reboots into the new image)
     char f[100]; snprintf(f, sizeof(f), "download/flash of %s FAILED (rejected/timeout/size) -- staying on %s", ver.c_str(), FW_VERSION);
     otaNote(f);
@@ -2121,7 +2122,7 @@ static void handleCheckOta() {
   // no-update / gate-blocked manual checks -- the JSON response already says so).
   if (wouldUpdate) {
     char p[128]; snprintf(p, sizeof(p), "Manual check: v%s available -> starting update from v%s", mver.c_str(), FW_VERSION);
-    logStatus("OTA check (manual)", p, "default", "mag");
+    logStatusDirect("OTA check (manual)", p, "default", "mag");
   }
 
   String j = String(F("{\"current\":\"")) + FW_VERSION + "\",\"gates\":{";
@@ -2817,7 +2818,7 @@ static void serviceSavedCall() {
   snprintf(msg, sizeof(msg), "A real call was detected %s but its pre-alert was not delivered before the "
            "device restarted. %s, so the crew was NOT paged now (dispatch will have paged).",
            known ? when : "(time unknown)", known ? "It is older than 2 min" : "Its age is unknown");
-  if (logStatus("Undelivered call before restart", msg, "high", "warning")) {
+  if (logStatusDirect("Undelivered call before restart", msg, "high", "warning")) {
     savedCallChecked = true;
     boxClearCallIf(savedCallEpoch);            // only if no newer call replaced it
   }
@@ -2909,7 +2910,7 @@ static const BaseType_t HUB_TASK_CORE = 0;
 static const int32_t  HUB_CONNECT_MS  = 6000;
 static const uint32_t HUB_ANSWER_MS   = 8000;
 static const size_t   HUB_REQ_MAX     = 1536;   // headers: the longest url, key and Access values fit
-static const size_t   HUB_RESP_MAX    = 4096;
+static const size_t   HUB_RESP_MAX    = 8192;
 
 struct HubConfig { HubUrl url; char key[160]; char cfId[128]; char cfSecret[160]; };
 struct HubShared {                    // allocated only once a key is configured
@@ -2922,6 +2923,7 @@ struct HubShared {                    // allocated only once a key is configured
   char      json[HUB_JSON_MAX];       // task only
   char      req[HUB_REQ_MAX];         // task only
   char      resp[HUB_RESP_MAX];       // task only
+  char      bye[3500];                // loop only: messages sent together before a restart
 };
 static HubShared*        hubS = nullptr;
 static SemaphoreHandle_t hubMux = nullptr;
@@ -2932,7 +2934,6 @@ static volatile uint32_t hubStackFree = 0;
 static uint32_t          hubHeapFree = 0, hubHeapBlock = 0;   // INTERNAL RAM, refreshed by loop()
 static uint32_t          hubHbSeq = 0, hubLastHbMs = 0;
 static bool              hubBootSent = false;
-static uint32_t          hubPrevRingEpoch = 0;    // last ring the hub took (NVS), so a restored call is not sent twice
 RTC_NOINIT_ATTR static HubGuard hubGuardRtc;
 
 static bool hubLock()    { return hubMux && xSemaphoreTake(hubMux, pdMS_TO_TICKS(50)) == pdTRUE; }
@@ -3007,9 +3008,6 @@ static void hubAfterCrewAttempt(bool simulated, const char* title, const char* b
   static uint32_t queuedCall = 0;
   if (queued && queuedCall == callDetectedMs && queuedSim == simulated) return;   // a retry
   queued = true; queuedCall = callDetectedMs; queuedSim = simulated;
-  // Re-sent after a restart and the hub already had this ring: nothing to add.
-  if (!simulated && callRestoredEpoch && hubPrevRingEpoch
-      && callRestoredEpoch + 3 >= hubPrevRingEpoch && hubPrevRingEpoch + 3 >= callRestoredEpoch) return;
   HubEvent& e = hubS->build;
   hubFillEvent(e, HUB_RING, "", title, body, "", "");
   e.test  = simulated;
@@ -3119,7 +3117,7 @@ static int hubSendOne(bool ring, uint32_t failedSoFar, bool* answerOk) {
       const size_t room = sizeof(h.resp) - 1 - got;
       const int r = client.read((uint8_t*)h.resp + got, (size_t)avail < room ? (size_t)avail : room);
       if (r <= 0) break;
-      got += (size_t)r;
+      got = hubDropHeaders(h.resp, got + (size_t)r);
       h.resp[got] = 0;
       code = hubHttpStatus(h.resp, got);
       if (code > 0 && code != 200) break;
@@ -3206,10 +3204,6 @@ static void hubApplyConfig() {
     // Unique per boot even if esp_random() repeats before the radio is up: a
     // repeated id would make the hub drop a ring as a duplicate.
     hubInit(hubS->q, esp_random() ^ (bootCount * 0x9E3779B1u));
-    Preferences p;
-    p.begin("fhabox", true);
-    if (p.isKey("hub_ring")) hubPrevRingEpoch = p.getUInt("hub_ring", 0);
-    p.end();
   }
   if (!hubLock()) return;
   hubS->conf = next;
@@ -3333,16 +3327,7 @@ static void serviceHub() {
   uint8_t kind = 0;
   if (!hubLock()) return;
   const HubHandBack what = hubTake(hubS->q, millis(), hubCrewBusy(), !hubEnabled, &hubS->back, &kind);
-  const uint32_t ringTaken = hubS->q.ringTakenEpoch;
   hubUnlock();
-
-  if (ringTaken && ringTaken != hubPrevRingEpoch && !hubCrewBusy()) {
-    hubPrevRingEpoch = ringTaken;
-    Preferences p;
-    p.begin("fhabox", false);
-    p.putUInt("hub_ring", ringTaken);
-    p.end();
-  }
 
   const HubEvent& e = hubS->back;
   if (what == HUB_ACCEPTED) {
@@ -3353,6 +3338,21 @@ static void serviceHub() {
     if (kind == HUB_K_RESTART) { hubRestartWaiting = false; hubRestartViaNtfy = true; restartTryMs = 0; }
     if (kind == HUB_K_CRASH)   { hubCrashWaiting = false; hubCrashViaNtfy = true; crashTryMs = 0; }
   }
+}
+
+// Before a requested restart: what still waits for the hub and owes ntfy goes
+// there in ONE send (the queue is RAM only). true = a send was made, so the
+// caller comes round again and re-checks for a call before restarting.
+static bool hubFlushForRestart() {
+  if (!hubS || WiFi.status() != WL_CONNECTED || hubCrewBusy() || !hubLock()) return false;
+  bool high = false;
+  const int n = hubDrainOwed(hubS->q, hubS->bye, sizeof(hubS->bye), &high);
+  hubUnlock();
+  if (!n) return false;
+  esp_task_wdt_reset();
+  sendNtfy(C.ntfyStatus.c_str(), "Messages before restart", hubS->bye,
+           high ? "high" : "default", "arrows_counterclockwise");
+  return true;
 }
 
 // ------------------------------------------------------------ status page
@@ -3637,7 +3637,8 @@ void loop() {
 
   // Deferred reboot (/reboot, OTA staged) -- lets the HTTP reply flush first.
   if (pendingRebootMs && (int32_t)(millis() - pendingRebootMs) >= 0
-      && !realCallInFlight()) {                // hold while a real call is confirmed / being delivered
+      && !realCallInFlight()                   // hold while a real call is confirmed / being delivered
+      && !hubFlushForRestart()) {              // one send first; the call is checked again after it
     Serial.println(F("[web] reboot requested"));
     noteReboot(pendingRebootWhy);
     delay(50);

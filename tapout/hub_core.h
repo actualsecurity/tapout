@@ -317,6 +317,22 @@ static inline int hubHttpStatus(const char* resp, size_t len) {
   return code;
 }
 
+// Once a 200's headers are complete, keep only its status line and what follows
+// them, so long headers (an Access cookie) never leave the body without room.
+// Returns the new length.
+static inline size_t hubDropHeaders(char* resp, size_t len) {
+  if (hubHttpStatus(resp, len) != 200) return len;
+  size_t eol = 0;
+  while (eol + 1 < len && !(resp[eol] == '\r' && resp[eol + 1] == '\n')) eol++;
+  for (size_t end = eol; end + 3 < len; end++) {
+    if (memcmp(resp + end, "\r\n\r\n", 4) != 0) continue;
+    if (end == eol) return len;
+    memmove(resp + eol, resp + end, len - end);
+    return eol + (len - end);
+  }
+  return len;
+}
+
 // Is this 200 really the hub taking THIS event? It must say "ok": true and name
 // the id. (A wrong hub_url that answers 200 to everything must not silence ntfy.)
 static inline bool hubAnswerOk(const char* resp, size_t len, const char* id) {
@@ -392,7 +408,6 @@ struct HubQ {
   bool     paused;
   bool     everTaken, everHb;
   uint32_t takenMs, hbTakenMs;
-  uint32_t ringTakenEpoch;      // wall clock of the last ring the hub took (0 = none)
   int      lastError;           // HTTP status or HUB_ERR_*; 0 = none since the last success
 };
 
@@ -519,7 +534,6 @@ static inline void hubResult(HubQ& q, int i, int result, bool answerOk, uint32_t
     q.lastError = 0; q.authFails = 0; q.paused = false;
     q.everTaken = true; q.takenMs = now;
     if (s.kind == HUB_K_HEARTBEAT) { q.everHb = true; q.hbTakenMs = now; }
-    if (ring && !s.ev.test) q.ringTakenEpoch = s.ev.epoch;
     s.state = s.owesNtfy ? HUB_TAKEN : HUB_FREE;
     return;
   }
@@ -570,6 +584,32 @@ static inline HubHandBack hubTake(HubQ& q, uint32_t now, bool crewBusy, bool hub
   s.owesNtfy = false;
   if (s.state == HUB_TAKEN || s.state == HUB_GIVEN_UP || hubOff) s.state = HUB_FREE;
   return what;
+}
+
+// A restart is about to happen: every message that still owes ntfy, oldest
+// first, as one "title: text" list for ONE send. Returns how many. Not the crash
+// report: its dump stays in flash and is reported again after the boot.
+static inline int hubDrainOwed(HubQ& q, char* out, size_t cap, bool* high) {
+  size_t used = 0;
+  int n = 0;
+  *high = false;
+  if (!cap) return 0;
+  out[0] = 0;
+  for (;;) {
+    HubEntry* best = NULL;
+    for (int i = HUB_RING_SLOTS; i < HUB_SLOTS; i++) {
+      HubEntry& s = q.e[i];
+      if (!hubOccupied(s) || !s.owesNtfy || s.state == HUB_TAKEN || s.kind == HUB_K_CRASH) continue;
+      if (!best || (int32_t)(s.order - best->order) < 0) best = &s;
+    }
+    if (!best) return n;
+    const int w = snprintf(out + used, cap - used, "%s%s: %s", n ? "\n" : "", best->ev.title, best->ev.text);
+    if (w > 0) used = used + (size_t)w < cap ? used + (size_t)w : cap - 1;
+    if (strcmp(best->ev.prio, "high") == 0) *high = true;
+    best->owesNtfy = false;
+    if (best->state == HUB_GIVEN_UP) best->state = HUB_FREE;
+    n++;
+  }
 }
 
 static inline bool hubHeartbeatFresh(const HubQ& q, uint32_t now) {
