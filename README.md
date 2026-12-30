@@ -445,6 +445,7 @@ gracefully if its rule is missing.
 | Direction | Port / proto | Endpoint | Purpose | Status |
 |-----------|--------------|----------|---------|--------|
 | Outbound | TCP 443 | ntfy.sh (`159.203.148.75`) | **Ring alerts (required)** | Confirmed working |
+| Outbound | TCP 443 | the sizeup hub's host name (behind Cloudflare) | [sizeup hub](#sizeup-hub-optional), if used | Add for the hub |
 | Outbound | TCP 443 | `raw.githubusercontent.com` | **Pull-OTA manifest** | Add for OTA |
 | Outbound | TCP 443 | `github.com`, `objects.githubusercontent.com` | **Pull-OTA signed `.bin`** (release asset 302 → CDN) | Add for OTA |
 | Outbound | TCP 443 | `codeload.github.com` | GitHub asset/CDN path (optional) | Add for OTA |
@@ -558,6 +559,81 @@ Let's Encrypt rotation can't fail the CALL path closed; outbound 443 to ntfy is
 pinned to its single IP. **For OTA, authenticity does not rely on TLS at all** —
 it relies on the embedded signing key (RAIL A). If you suspect tampering on the
 alert path, rotate the `ntfy_*` topics via `/provision`.
+
+## sizeup hub (optional)
+
+Tapout can also report to a **sizeup hub**: rings, a heartbeat every 5 minutes,
+and the status messages. It is **off until a hub key is stored**: no extra task,
+no connections, no extra memory, and everything above works as before.
+
+**The crew page does not change.** It is sent first, by the same code, to the
+same topic. The hub gets its copy of a ring only after the first crew send has
+ended, whether it succeeded or failed.
+
+### Turning it on
+
+```
+curl -u crew:<web_pass> http://<device-ip>/provision \
+  -d 'hub_url=https://hub.example.org' \
+  -d 'hub_key=tp1.<id>.<secret>' \
+  -d 'hub_cf_id=<access-client-id>' \
+  -d 'hub_cf_secret=<access-client-secret>'
+```
+
+It applies at once, with no reboot (the setup portal has the same four fields).
+All four are write-only, like `ntfy_token`: never shown on a page, in JSON or on
+serial. `hub_url` must be `https://`. NVS keys: `hub_url`, `hub_key`,
+`hub_cf_id`, `hub_cf_secret` (and `hub_tripped`, set by the guard below).
+
+**Firewall:** allow outbound **TCP 443 to the hub's host name**. The hub sits
+behind Cloudflare, so its addresses change: allow by name, or allow Cloudflare's
+published ranges. Without the rule, status messages simply keep going to ntfy.
+
+### Turning it off
+
+`curl -u crew:<web_pass> -d hub_clear=1 http://<device-ip>/provision` removes all
+hub settings. Revoking the key on the hub also works: the device backs off and
+its status messages go to ntfy.
+
+### What goes where
+
+| Message | Hub on and accepting | Hub not accepting |
+|---|---|---|
+| Crew page | ntfy CALL topic (and a copy of the ring to the hub) | ntfy CALL topic |
+| Status messages, restart and crash reports | hub only | ntfy STATUS, after at most about 20 s (45 s if a request is stuck) |
+| Heartbeat | hub, every 5 min; the ntfy one pauses | ntfy heartbeat as before (resumes once no hub heartbeat was accepted for 11 min) |
+| OTA staged / trial result / rollback | ntfy STATUS | ntfy STATUS |
+
+The ntfy heartbeat is also not paused while ntfy is refusing sends. The dead-man
+check-in is unchanged. An accepted status message is one the hub answered with
+`200`, `"ok":true` and the event's id.
+
+While the ntfy heartbeat is paused, a rejected ntfy token or a used-up ntfy quota
+may not be noticed until the next crew page. Keep the dead-man check set up, and
+test the crew path after changing the ntfy token.
+
+### How it behaves
+
+- A task of its own does the network, on the other core from `loop()`, with a
+  fixed queue (4 slots for rings, 8 for everything else).
+- **TLS is verified** against pinned public roots (`tapout/hub_roots.h`: Google
+  Trust Services, Let's Encrypt, SSL.com, Sectigo) and the host name. The
+  certificate's dates are checked once the clock is set. A failed check sends
+  nothing. Redirects are not followed. ntfy is not affected.
+- A ring is retried every 3 s and a status event every 10 s for 2 minutes, then
+  dropped. `400`/`413` are not retried. `401`/`403` pause status events for
+  1 min, doubling to 30 min.
+- While a crew page is pending or being sent, status events wait.
+- It connects only if enough internal memory is left for the crew page's own TLS
+  connection (150 KB free, largest block 68 KB).
+- **Guard:** two crashes or watchdog restarts within 30 minutes of running with
+  the hub on turn the hub part off, and say so on ntfy STATUS and the status
+  page. Provision `hub_key` again to turn it back on.
+- Status page and `/status.json` (`hub`): on/off, last accepted, last error,
+  failures, waiting, task stack headroom and internal heap.
+
+Host tests:
+`c++ -std=c++17 -o /tmp/thub tools/test_hub_core.cpp && /tmp/thub`
 
 ## Security notes
 
