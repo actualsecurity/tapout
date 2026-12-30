@@ -2194,6 +2194,7 @@ static void otaCheckProbationOnBoot() {
     Preferences pp;
     pp.begin("fhacfg", false);
     if (pp.getBool("ota_pending", false)) pp.putBool("ota_pending", false);
+    if (pp.isKey("ota_prev_ver")) pp.remove("ota_prev_ver");   // left by a trial the boot loader undid
     pp.end();
   }
   // NOT on probation: commit the running image as a VALID rollback anchor. This is
@@ -2274,6 +2275,7 @@ static void otaServiceProbation() {
     // the auto-update can't churn-loop on a bad-but-signed build.
     cfg.begin("fhacfg", false);
     cfg.putString("ota_failed_ver", FW_VERSION);
+    cfg.remove("ota_prev_ver");
     cfg.end();
     logStatusDirect("OTA rolled back",
              (String("Firmware v") + FW_VERSION + " FAILED its 60s health trial ("
@@ -2350,12 +2352,10 @@ static void otaSwitchBack(bool boxReady) {
   Preferences p;
   p.begin("fhacfg", false);
   p.putString("ota_failed_ver", FW_VERSION);          // first: never fetched again
+  p.remove("ota_prev_ver");
   p.end();
-  otaWatch.switched = 1;                              // once
-  otaWatchSeal(otaWatch);
-  otaWatchSave();
   char why[96];
-  snprintf(why, sizeof(why), "Tapout went back to %s%s: v%s crashed %u times",
+  snprintf(why, sizeof(why), "Tapout " OTA_FELL_BACK " %s%s: v%s crashed %u times",
            otaWatch.prev[0] ? "v" : "the previous version", otaWatch.prev, FW_VERSION, (unsigned)otaWatch.count);
   if (boxReady) noteReboot(why);
   else {
@@ -2370,6 +2370,9 @@ static void otaSwitchBack(bool boxReady) {
   p.remove("why");
   p.remove("why_boot");
   p.end();
+  otaWatch.switched = 1;          // do not ask again (marking the slot invalid is what makes it once)
+  otaWatchSeal(otaWatch);
+  otaWatchSave();
   char m[120];
   snprintf(m, sizeof(m), "v%s crashed repeatedly, but going back was refused (esp_err 0x%x). Still running it.",
            FW_VERSION, (unsigned)rb);
@@ -2402,10 +2405,15 @@ static void otaWatchService() {
   static uint32_t lastMs = 0;
   if (!otaWatchOn || millis() - lastMs < 10000) return;
   lastMs = millis();
-  // Never while a call is saved and not yet dealt with, confirmed or in flight.
+  // Never while a call is saved and not yet dealt with, confirmed or in flight,
+  // nor while the line is active or has just been (a ring may only have begun).
   if (otaSwitchDue && !(savedCallEpoch && !savedCallChecked) && !realCallInFlight() && !callPending) {
-    otaSwitchDue = false;
-    otaSwitchBack(true);
+    const uint32_t act = lastRingActiveMs;            // read BEFORE millis()
+    if (digitalRead(RING_PIN) == HIGH && millis() - act >= RING_REARM_IDLE_MS
+        && !hubFlushForRestart()) {                   // one send first; all of it is checked again after
+      otaSwitchDue = false;
+      otaSwitchBack(true);
+    }
   }
   uint32_t add = 0;
   if (millis() - otaWatchRanMs >= 10UL * 60UL * 1000UL) {
@@ -2732,8 +2740,9 @@ static void serviceRestartReport() {
 
   bool unexpected = true;
   const char* cause;
-  if (rebootWhy[0]) { cause = "requested restart"; unexpected = false; }
-  if (strstr(rebootWhy, "went back to")) { cause = "crash fall-back"; unexpected = true; }   // high priority
+  const OtaRestartWhy recorded = otaRestartWhy(rebootWhy);
+  if (recorded == OTA_WHY_FELL_BACK)  { cause = "crash fall-back"; unexpected = true; }     // high priority
+  else if (recorded == OTA_WHY_ASKED) { cause = "requested restart"; unexpected = false; }
   else switch (bootReason) {
     case ESP_RST_POWERON:    cause = "POWER LOSS: it was unplugged, power-cycled, the reset button was pressed, or the supply cut out"; break;
     case ESP_RST_BROWNOUT:   cause = "BROWNOUT: the power supply sagged too low (check the USB supply/cable)"; break;

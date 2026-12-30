@@ -23,6 +23,7 @@ struct Dev {
   std::string failedVer, prevVer, pcall;
   OtaWatch w{}; bool haveW = false;
   bool onTrial = false, switchDue = false;
+  bool refuse = false, cutBeforeMark = false;           // the rollback call fails / power is lost just before it
   int switches = 0;
   explicit Dev(const char* old = "2.0.18", bool oldGuarded = false) { slot[0] = {old, VALID, oldGuarded}; }
   Slot& run() { return slot[active]; }
@@ -46,7 +47,9 @@ struct Dev {
     return otaCanSwitch(w, run().ver.c_str(), failedVer.c_str(), ok, ok && other().ver == run().ver);
   }
   void goBack() {
-    failedVer = run().ver; w.switched = 1; otaWatchSeal(w);
+    failedVer = run().ver;
+    if (cutBeforeMark) { cutBeforeMark = false; start(POWER); return; }
+    if (refuse) { w.switched = 1; otaWatchSeal(w); return; }
     run().st = INVALID; active ^= 1; switches++;
     start(ASKED);
   }
@@ -159,6 +162,21 @@ static void testWatchOrders() {
     check("second update crashing goes back one", d.is("3.0.0") && d.failedVer == "3.1.0" && d.switches == 1); }
 }
 
+static void testSwitchWrites() {
+  { Dev d = updated(); d.cutBeforeMark = true; for (int i = 0; i < 3; i++) d.start(CRASH);
+    check("power cut before the slot is marked: the next boot goes back", d.is("2.0.18") && d.switches == 1); }
+  { Dev d = updated(); d.refuse = true; for (int i = 0; i < 3; i++) d.start(CRASH);
+    d.refuse = false; for (int i = 0; i < 5; i++) d.start(CRASH);
+    check("refused: not asked again", d.is("3.0.0") && d.w.switched && !d.switches); }
+}
+
+static void testRestartWhy() {
+  check("why: nothing recorded -> the reset reason", otaRestartWhy("") == OTA_WHY_RESET_REASON);
+  for (const char* r : {"requested reboot", "/reboot from the web page", "OTA update to v3.0.0", "self-heal"})
+    check(std::string("why: asked: ") + r, otaRestartWhy(r) == OTA_WHY_ASKED);
+  check("why: fall-back", otaRestartWhy("Tapout went back to v2.9.0: v3.0.0 crashed 3 times") == OTA_WHY_FELL_BACK);
+}
+
 static void testCalls() {
   { Dev d = updated(); d.start(CRASH); d.start(CRASH); d.pcall = "call"; d.start(CRASH);
     check("saved call: this start pages it first", d.is("3.0.0") && d.switchDue && !d.switches);
@@ -183,12 +201,25 @@ static void testSketch() {
   const size_t rec = src.find("otaWatchBegin();                              //"),
                commit = src.find("esp_ota_mark_app_valid_cancel_rollback();     // COMMIT");
   check("sketch: watch recorded before the commit", rec != std::string::npos && rec < commit);
+  // the restart cause: one chain, so only an unrecorded restart reads the reset reason
+  const size_t a = src.find("if (recorded == OTA_WHY_FELL_BACK)"), b = src.find("else if (recorded == OTA_WHY_ASKED)"),
+               c = src.find("else switch (bootReason) {");
+  check("sketch: restart cause is one if / else if / else switch", a < b && b < c && c != std::string::npos
+        && src.substr(a, c - a).find("\n  if ") == std::string::npos);
+  check("sketch: the fall-back reason carries the marker", src.find("\"Tapout \" OTA_FELL_BACK \" %s%s") != std::string::npos);
+  const std::string sw = src.substr(src.find("\nstatic void otaWatchService() {"), 1200);
+  check("sketch: the switch from loop() waits for a quiet line and hands over ntfy",
+        sw.find("digitalRead(RING_PIN) == HIGH") < sw.find("otaSwitchBack(true)")
+        && sw.find("RING_REARM_IDLE_MS") < sw.find("hubFlushForRestart()")
+        && sw.find("hubFlushForRestart()") < sw.find("otaSwitchBack(true)"));
 }
 
 int main() {
   testDecisions();
   testTrialOrders();
   testWatchOrders();
+  testSwitchWrites();
+  testRestartWhy();
   testCalls();
   testSketch();
   printf("%d passed, %d failed\n", passed, failed);

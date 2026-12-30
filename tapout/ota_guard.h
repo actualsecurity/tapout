@@ -47,6 +47,16 @@ static inline OtaTrialStep otaTrialStep(bool healthy, int32_t pastMs, bool callI
   return OTA_TRIAL_ROLLBACK;
 }
 
+// ---------------------------------------------------------------- restart report
+// What explains this boot: the reason the last one recorded, else the reset
+// reason. A crash fall-back records a reason with OTA_FELL_BACK in it.
+#define OTA_FELL_BACK "went back to"
+enum OtaRestartWhy : uint8_t { OTA_WHY_RESET_REASON = 0, OTA_WHY_ASKED, OTA_WHY_FELL_BACK };
+static inline OtaRestartWhy otaRestartWhy(const char* recorded) {
+  if (!recorded[0]) return OTA_WHY_RESET_REASON;
+  return strstr(recorded, OTA_FELL_BACK) ? OTA_WHY_FELL_BACK : OTA_WHY_ASKED;
+}
+
 // ---------------------------------------------------------------- crash watch
 static const uint32_t OTA_WATCH_MAGIC    = 0x57415443;           // "WATC"
 static const uint32_t OTA_WATCH_RUN_S    = 24UL * 3600UL;        // running time watched

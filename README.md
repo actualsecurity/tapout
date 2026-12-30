@@ -293,8 +293,16 @@ crashes too, the older image takes it over (the call stays in NVS). The image th
 comes up reports the reason in its restart message on STATUS ("Tapout went back
 to …: v… crashed 3 times"; v2.0.18 sends it at low priority, plus its crash
 report at high). An image too broken to reach `setup()` after its commit is not
-covered. A serial or ArduinoOTA flash is not watched. Decisions:
+covered. An ArduinoOTA flash gets the trial and the watch like a pulled update;
+only a serial flash gets neither. Decisions:
 `tapout/ota_guard.h`; test: `c++ -std=c++17 -o /tmp/tog tools/test_ota_guard.cpp && /tmp/tog`.
+
+Limits of the fall-back:
+- A power cut inside the 60 s trial leaves a good version marked as failed; it
+  needs a new version number.
+- A ring line stuck active for the whole trial does the same.
+- A newer download that fails within the 24 h has already overwritten the other
+  slot, so there is no way back until an update succeeds.
 
 **No update during a call.** Ring handling runs first every loop; `otaSafeToStart()`
 refuses while a call is latched/in-flight or the line is active, and the download
