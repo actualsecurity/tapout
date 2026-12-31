@@ -4148,11 +4148,13 @@ static bool sendNtfy(const char* url, const char* title, const char* message,
   if (code > 0 && code < 300) {
     Serial.printf("[ntfy] sent OK (HTTP %d)\n", code);
     netOk();
+    // A refused page that has now gone out was late, not lost (fireCallAlert says so).
+    if (crewSendOpen && !callSimulated && ntfyRefusedCallEpoch == callRingEpoch) ntfyRefusedCallEpoch = 0;
     if (ntfyRefusedSinceMs) {                // publishing is back: say what was missed
       uint32_t mutedS = (millis() - ntfyRefusedSinceMs) / 1000;
       char m[300];
       snprintf(m, sizeof(m), "ntfy.sh refused %u publish%s with HTTP 429 (rate limit / daily quota) over the "
-               "last %s. Everything sent in that window was lost%s. Free-tier cap is 250 messages/day per IP.",
+               "last %s. What was refused and not sent again is lost%s. Free-tier cap is 250 messages/day per IP.",
                (unsigned)ntfyRefusedCount, ntfyRefusedCount == 1 ? "" : "es", fmtDuration(mutedS * 1000UL).c_str(),
                ntfyRefusedCallEpoch ? " -- INCLUDING A REAL CREW PAGE" : "");
       ntfyRefusedSinceMs = 0; ntfyRefusedCount = 0; ntfyAuthFailed = false;
@@ -4171,7 +4173,7 @@ static bool sendNtfy(const char* url, const char* title, const char* message,
   if (code == 429 || code == 403 || code == 401) {
     if (!ntfyRefusedSinceMs) ntfyRefusedSinceMs = millis() ? millis() : 1;
     if (ntfyRefusedCount < 65535) ntfyRefusedCount++;
-    if (crewSendOpen && callRingEpoch) ntfyRefusedCallEpoch = callRingEpoch;   // a real page was refused
+    if (crewSendOpen && callRingEpoch && !callSimulated) ntfyRefusedCallEpoch = callRingEpoch;   // a real page was refused
   }
   netFail(code);
   return false;
