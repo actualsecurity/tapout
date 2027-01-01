@@ -53,10 +53,15 @@
  *   - Dead-man's-switch: optional pull-based check-in to an external uptime
  *     monitor, WITHHELD when the device is degraded, so silence becomes the
  *     alarm; plus a machine-checkable "healthy" verdict + "faults" list in JSON
+ *   - Optional sizeup hub (off until a hub key is provisioned): rings, heartbeats
+ *     and status messages are also POSTed to the hub from a separate task with
+ *     verified TLS. The crew page is unchanged and always goes first.
  *
  * NETWORK / FIREWALL (the IoT VLAN -- currently ONLY outbound TCP 443 to
  * ntfy.sh is allowed). Each optional feature degrades gracefully if its port
  * is still blocked. Rules the user must add to fully enable everything:
+ *   - sizeup HUB ........ OUTBOUND TCP 443 to the hub's host name (behind
+ *                         Cloudflare, so allow by name or Cloudflare's ranges)
  *   - ntfy ALERTS ....... OUTBOUND TCP 443 to ntfy.sh (159.203.148.75, already
  *                         allowed) PLUS OUTBOUND UDP 53 to the VLAN DNS resolver
  *                         (e.g. 192.168.10.1). EVERY ntfy send resolves the name
@@ -99,6 +104,11 @@
 #include <stdarg.h>
 #include "public_key.h"     // RSA-2048 signing public key (RAIL A) -- committed, not secret
 #include "ring_detect.h"    // ring-PATTERN detector (rejects boot/replug/brownout blips)
+#include <mbedtls/x509_crt.h>  // hub only: the server certificate's dates
+#include <lwip/netdb.h>     // hub only: thread-safe name lookup
+#include "ota_guard.h"
+#include "hub_core.h"       // sizeup hub: every decision (host-tested)
+#include "hub_roots.h"      // sizeup hub: the public roots its certificate must chain to
 
 // ======================= USER CONFIG -- SECRET-FREE DEFAULTS =============
 // v2.0.0: ALL secrets now live in NVS namespace "fhacfg" (Preferences), written
@@ -306,6 +316,7 @@ static RingDet      ringDet          = {};  // ring-pattern detector (ring_detec
 static portMUX_TYPE ringMux          = portMUX_INITIALIZER_UNLOCKED;
 static esp_timer_handle_t ringTimer  = nullptr;
 static bool         ringTimerOk      = false;   // false => loop() samples inline (fallback)
+static volatile uint32_t ringTicks   = 0;       // timer samples taken (the update trial looks at it)
 static bool         idleSinceAlert   = true;    // line idle >= RING_REARM_IDLE_MS since the last page (=> next pattern is a NEW call)
 static uint32_t     ringPagesPending = 0;       // confirmed NEW calls not yet handed to the alert pipeline
 static uint32_t     ringPageAtMs     = 0;       // millis() the newest one was confirmed
@@ -464,7 +475,29 @@ static void serviceRestartReport();
 static void serviceCrashReport();
 static void serviceSavedCall();
 static bool logStatus(const char* title, const char* body, const char* prio, const char* tags);
+static bool logStatusNtfy(const char* title, const char* body, const char* prio, const char* tags,
+                          uint32_t atMs, uint32_t epoch);
+static bool logStatusDirect(const char* title, const char* body, const char* prio, const char* tags);
 static void serviceStatusLog();
+// ----- sizeup hub (defined in the SIZEUP HUB section) -----
+static void hubAfterCrewAttempt(bool simulated, const char* title, const char* body);
+static bool hubRoutable();
+static bool hubPost(uint8_t type, const char* code, const char* title, const char* body,
+                    const char* prio, const char* tags, uint8_t kind);
+static void hubApplyConfig();
+static void hubBootGuard();
+static void hubServiceGuard();
+static void serviceHub();
+static bool hubHeartbeatCovers();
+static bool hubProvisionFields();
+static String hubWebSummary();
+static void hubStatusJson();
+static const char* hubProvisionError = nullptr;
+static const char* hubProvisionNote  = nullptr;
+static bool hubFlushForRestart();
+static bool     hubRestartWaiting = false, hubRestartViaNtfy = false;  // restart report offered to the hub
+static bool     hubCrashWaiting   = false, hubCrashViaNtfy   = false;  // crash report offered to the hub
+static uint32_t restartTryMs = 0, crashTryMs = 0;                       // report attempt throttles
 
 // ----- Never-lose-a-call queue -----
 static bool     callPending    = false;
@@ -500,6 +533,10 @@ enum OtaState { PULL_OTA_IDLE, PULL_OTA_DOWNLOADING, PULL_OTA_PENDING_REBOOT };
 static OtaState  otaState        = PULL_OTA_IDLE;
 static uint32_t  lastOtaCheckMs  = 0;        // throttles otaCheckManifest()
 static bool      g_onProbation   = false;    // booted into a freshly-flashed image on trial
+static OtaWatch  otaWatch;                   // crash watch over a committed pulled update (ota_guard.h)
+static bool      otaWatchOn      = false;
+static bool      otaSwitchDue    = false;    // go back once the saved call is dealt with
+static uint32_t  otaWatchRanMs   = 0;
 static uint32_t  trialDeadlineMs = 0;        // millis() by which the new image must prove healthy
 static char      otaPendingVer[16] = {0};    // version we are staging / on trial (for status.json)
 // OTA poll visibility: last poll outcome (shown on /status.json; survives the throttle)
@@ -597,6 +634,9 @@ static void handleSetupForm();
 static void provisionFromArgs();
 static void otaCheckProbationOnBoot();
 static void otaServiceProbation();
+static void otaWatchAtBoot();
+static void otaWatchService();
+static void otaWatchBegin();
 static void otaCheckManifest();
 static bool otaDownloadAndFlash(const String& url, size_t totalSize);
 static bool otaEnabledAndSafe();
@@ -963,6 +1003,7 @@ static void fireCallAlert(bool simulated) {
   crewSendOpen = true;                   // the ONLY place allowed to post to the CALL topic
   const bool sent = sendNtfy(url, title, msg, prio, tags);
   crewSendOpen = false;
+  hubAfterCrewAttempt(simulated, title, msg);   // copy only, never a send; no-op without a hub key
   if (!sent) {
     callLastFailCode = lastNtfyCode;
     if (callAttempts == 0) callFirstFailCode = lastNtfyCode;      // logged on STATUS later
@@ -1217,10 +1258,12 @@ static void handleRoot() {
   row(F("Last reset"),    String(gResetReason));
   {
     uint32_t since = now - lastHeartbeatMs;
-    uint32_t until = (since >= HEARTBEAT_MS) ? 0 : (HEARTBEAT_MS - since);
+    const uint32_t period = hubHeartbeatCovers() ? HUB_NTFY_HB_COVERED_MS : HEARTBEAT_MS;
+    uint32_t until = (since >= period) ? 0 : (period - since);
     row(F("Heartbeat"),   String(F("last ")) + fmtDuration(since) +
                           F(" ago, next in ") + fmtDuration(until));
   }
+  row(F("sizeup hub"), hubWebSummary());
   row(F("Firmware build"), String(FW_BUILD_MARK));
   server.sendContent(F("</table></div>"));
 
@@ -1303,7 +1346,7 @@ static void handleStatusJson() {
   server.sendContent(String(F(",\"heartbeat_ms_ago\":")) + String(now - lastHeartbeatMs));
   server.sendContent(String(F(",\"heartbeat_seq\":")) + String((unsigned long)heartbeatSeq));
   server.sendContent(String(F(",\"heartbeat_topic\":\"")) + (hbDedicated() ? "dedicated" : "status") + "\"");
-  server.sendContent(String(F(",\"heartbeat_period_s\":")) + String((unsigned long)(HEARTBEAT_MS / 1000)));
+  server.sendContent(String(F(",\"heartbeat_period_s\":")) + String((unsigned long)((hubHeartbeatCovers() ? HUB_NTFY_HB_COVERED_MS : HEARTBEAT_MS) / 1000)));
   server.sendContent(String(F(",\"real_calls_delivered\":")) + String((unsigned long)realCallsDelivered));
 
   // TLS-readiness telemetry: the largest CONTIGUOUS free block is the predictive
@@ -1315,6 +1358,11 @@ static void handleStatusJson() {
   server.sendContent(String(F(",\"largest_free_block\":")) + String((unsigned long)largest));
   server.sendContent(String(F(",\"min_free_heap\":")) + String((unsigned long)esp_get_minimum_free_heap_size()));
   server.sendContent(String(F(",\"tls_ready\":")) + (frag ? "false" : "true"));
+  // INTERNAL RAM only (what TLS can use; the figures above include PSRAM).
+  server.sendContent(String(F(",\"heap_internal\":"))
+                     + String((unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
+  server.sendContent(String(F(",\"heap_internal_block\":"))
+                     + String((unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
 
   // Single machine-checkable verdict + fault list. An external monitor can alarm
   // on healthy==false OR on this page going unreachable.
@@ -1406,6 +1454,8 @@ static void handleStatusJson() {
   server.sendContent(String(F(",\"ntfy_refused_for_ms\":")) + String(ntfyRefusedSinceMs ? (now - ntfyRefusedSinceMs) : 0));
   server.sendContent(String(F(",\"ntfy_refused_count\":")) + String((unsigned)ntfyRefusedCount));
   server.sendContent(String(F(",\"ntfy_token_set\":")) + (C.ntfyToken.length() ? "true" : "false"));
+
+  hubStatusJson();
 
   // ring_log streamed per-event (no large String). MUST be the last field.
   server.sendContent(F(",\"ring_log\":{\"count\":"));
@@ -1585,10 +1635,12 @@ static void provisionFromArgs() {
     C.ringMinMs = clampRingMinMs((uint32_t)server.arg("ring_min_ms").toInt());
     cfg.putUInt("ring_min_ms", C.ringMinMs);
   }
+  const bool hubChanged = hubProvisionFields();      // write-only, like ntfy_token
   cfg.putBool("provisioned", true);
   cfg.end();
   esp_task_wdt_reset();                              // NVS commit can take a few ms
   applyRingConfig();                                 // ring mode takes effect immediately
+  if (hubChanged) hubApplyConfig();                  // hub on/off takes effect immediately
 }
 
 // GET / in SETUP MODE -- the SoftAP provisioning form. Password fields render
@@ -1627,6 +1679,10 @@ static void handleSetupForm() {
     "<label>OTA check interval (minutes)</label><input name='ota_interval' value='360'>"
     "<label>Ring mode: single = page on the 1st ring (default), pattern = only on a 2-ring pattern</label>"
     "<input name='ring_mode' value='single'>"
+    "<label>sizeup hub url (optional, https://)</label><input name='hub_url' placeholder='https://hub.example.org'>"
+    "<label>sizeup hub key (optional)</label><input name='hub_key' type='password' placeholder='tp1...'>"
+    "<label>Cloudflare Access client id (optional)</label><input name='hub_cf_id' type='password'>"
+    "<label>Cloudflare Access client secret (optional)</label><input name='hub_cf_secret' type='password'>"
     "<button type='submit'>Save &amp; reboot</button></form>"
     "<p class='sub'>After saving, the device reboots and joins your WiFi.</p>"
     "</div></body></html>"));
@@ -1664,7 +1720,10 @@ static void startSetupPortal() {
   server.on("/",     HTTP_GET,  handleSetupForm);
   server.on("/save", HTTP_POST, [](){
     provisionFromArgs();
-    server.send(200, "text/plain", "Saved. Rebooting...\n");
+    String out = hubProvisionError ? String(F("Saved, except: ")) + hubProvisionError + F(".")
+                                   : String(F("Saved."));
+    if (hubProvisionNote) { out += ' '; out += hubProvisionNote; out += '.'; }
+    server.send(200, "text/plain", out + F(" Rebooting...\n"));
     noteReboot("setup portal: new settings saved");
     delay(300);
     ESP.restart();
@@ -1770,6 +1829,7 @@ static bool otaEnabledAndSafe() {
 // UNDEFINED/PENDING image that could not serve as a fallback.
 static bool otaSafeToStart() {
   if (otaState != PULL_OTA_IDLE) return false;                         // already staged, waiting to reboot
+  if (otaSwitchDue) return false;                                      // the other slot is the way back
   if (callPending) return false;                                       // a call is latched/in-flight
   if (digitalRead(RING_PIN) == LOW) return false;                      // line active right now
   { uint32_t act = lastRingActiveMs;   // read BEFORE millis(): the 5 ms sampler may update it concurrently
@@ -1930,9 +1990,10 @@ static bool otaDownloadAndFlash(const String& url, size_t totalSize /* firmware 
   cfg.begin("fhacfg", false);
   cfg.putBool("ota_pending", true);
   cfg.putString("ota_pend_ver", otaPendingVer);
+  cfg.putString("ota_prev_ver", FW_VERSION);          // what the new image would go back to
   cfg.end();
   otaState = PULL_OTA_PENDING_REBOOT;
-  logStatus("OTA staged",
+  logStatusDirect("OTA staged",
            (String("v") + otaPendingVer + " downloaded + signature verified + written to the "
             "standby slot. Rebooting into a 60s health trial...").c_str(),
            "default", "arrows_counterclockwise");
@@ -2010,7 +2071,7 @@ static void otaCheckManifest() {
   otaPendingVer[sizeof(otaPendingVer) - 1] = 0;
   char m[110]; snprintf(m, sizeof(m), "v%s found (running v%s) -- downloading the signed image...", ver.c_str(), FW_VERSION);
   otaNote(m);
-  logStatus("OTA update found", m, "default", "arrow_down");
+  logStatusDirect("OTA update found", m, "default", "arrow_down");
   if (!otaDownloadAndFlash(url, sz)) {     // returns ONLY on failure (success reboots into the new image)
     char f[100]; snprintf(f, sizeof(f), "download/flash of %s FAILED (rejected/timeout/size) -- staying on %s", ver.c_str(), FW_VERSION);
     otaNote(f);
@@ -2072,7 +2133,7 @@ static void handleCheckOta() {
   // no-update / gate-blocked manual checks -- the JSON response already says so).
   if (wouldUpdate) {
     char p[128]; snprintf(p, sizeof(p), "Manual check: v%s available -> starting update from v%s", mver.c_str(), FW_VERSION);
-    logStatus("OTA check (manual)", p, "default", "mag");
+    logStatusDirect("OTA check (manual)", p, "default", "mag");
   }
 
   String j = String(F("{\"current\":\"")) + FW_VERSION + "\",\"gates\":{";
@@ -2116,6 +2177,13 @@ static void otaCheckProbationOnBoot() {
   if (stOk && st == ESP_OTA_IMG_PENDING_VERIFY) {
     g_onProbation   = true;
     trialDeadlineMs = millis() + 60000;     // 60 s to prove health
+    // Before anything new can crash: this version counts as failed until the
+    // trial passes (the commit removes it). If the boot loader puts the old
+    // image back, that image will not fetch this version again.
+    Preferences pf;
+    pf.begin("fhacfg", false);
+    pf.putString("ota_failed_ver", FW_VERSION);
+    pf.end();
     Serial.println(F("[ota] booted PENDING_VERIFY -- on 60s health probation"));
     return;
   }
@@ -2126,6 +2194,7 @@ static void otaCheckProbationOnBoot() {
     Preferences pp;
     pp.begin("fhacfg", false);
     if (pp.getBool("ota_pending", false)) pp.putBool("ota_pending", false);
+    if (pp.isKey("ota_prev_ver")) pp.remove("ota_prev_ver");   // left by a trial the boot loader undid
     pp.end();
   }
   // NOT on probation: commit the running image as a VALID rollback anchor. This is
@@ -2137,7 +2206,8 @@ static void otaCheckProbationOnBoot() {
   esp_ota_mark_app_valid_cancel_rollback();
 }
 
-// RAIL B part 2: while on probation, COMMIT once healthy (WiFi + reach ntfy), or
+// RAIL B part 2: while on probation, COMMIT once healthy (ring sampler ticking,
+// detector armed, internal memory for TLS, WiFi + reach ntfy), or
 // ROLL BACK to the previous good image once the 60 s deadline passes. Health
 // deliberately excludes NTP/web/mDNS so a perfectly good image can never
 // false-revert just because an optional subsystem is degraded.
@@ -2153,19 +2223,29 @@ static void otaServiceProbation() {
   // and after the probe so a ring is sampled around the one blocking call.
   static const uint32_t PROBE_INTERVAL_MS = 5000;
   static uint32_t lastProbeMs = 0;
+  static uint32_t lastTicks = 0;
+  static uint8_t  fault = OTA_TRIAL_NTFY;        // why it is not healthy (yet)
 
   if (WiFi.status() != WL_CONNECTED) {
     // Not even WiFi yet -- cheap, non-blocking. Fall through to the deadline check.
   } else if (lastProbeMs == 0 || (millis() - lastProbeMs) >= PROBE_INTERVAL_MS) {
     lastProbeMs = millis();
     handleRing();                                   // sample the line right before the blocking GET
-    bool healthy = httpGetBounded(C.ntfyCall.c_str());
+    const uint32_t ticks = ringTicks;
+    fault = otaTrialLocal(ringTimerOk, ticks - lastTicks, ringDet.armed,
+                          heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                          heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    lastTicks = ticks;
+    bool healthy = fault == OTA_TRIAL_OK;
+    if (healthy && !httpGetBounded(C.ntfyCall.c_str())) { healthy = false; fault = OTA_TRIAL_NTFY; }
     handleRing();                                   // and right after it returns
     if (healthy) {
+      otaWatchBegin();                              // recorded BEFORE the commit (crash watch)
       esp_ota_mark_app_valid_cancel_rollback();     // COMMIT -> VALID
       g_onProbation = false;
       cfg.begin("fhacfg", false);
       cfg.putBool("ota_pending", false);
+      cfg.remove("ota_prev_ver");
       cfg.remove("ota_failed_ver");                 // this version proved healthy -> clear any stale marker
       cfg.end();
       C.otaFailedVer = "";
@@ -2176,28 +2256,30 @@ static void otaServiceProbation() {
                    " -- passed the 60s health trial and committed (no rollback). Now running v"
                    + FW_VERSION + ".";
         if (!sendNtfy(C.ntfyStatus.c_str(), "Update successful", m.c_str(), "default", "white_check_mark,tada"))
-          logStatus("Update successful", m.c_str(), "default", "white_check_mark,tada");
+          logStatusDirect("Update successful", m.c_str(), "default", "white_check_mark,tada");
       }
       Serial.println(F("[ota] probation PASSED -- image committed"));
       return;
     }
   }
 
-  if ((int32_t)(millis() - trialDeadlineMs) >= 0) {
+  const int32_t past = (int32_t)(millis() - trialDeadlineMs);
+  if (past >= 0) {
     // A real call confirmed/in flight: hold the rollback so the restart doesn't wipe
-    // it -- but only briefly. This image failed because it can't reach ntfy, so the
-    // call may never deliver from here; after 2 min, roll back regardless.
-    if ((int32_t)(millis() - trialDeadlineMs) < 120000 && realCallInFlight()) return;
+    // it -- but only briefly. A failed image may never deliver it, so after 2 min
+    // roll back regardless (the saved call is paged by the old image).
+    if (otaTrialStep(false, past, past < OTA_TRIAL_CALL_HOLD_MS && realCallInFlight()) != OTA_TRIAL_ROLLBACK) return;
     Serial.println(F("[ota] probation FAILED -- rolling back"));
     // Remember THIS version (the trial image's own FW_VERSION) as failed BEFORE we
     // revert, so the rolled-back old image refuses to re-stage it next interval and
     // the auto-update can't churn-loop on a bad-but-signed build.
     cfg.begin("fhacfg", false);
     cfg.putString("ota_failed_ver", FW_VERSION);
+    cfg.remove("ota_prev_ver");
     cfg.end();
-    logStatus("OTA rolled back",
-             (String("Firmware v") + FW_VERSION + " FAILED its 60s health trial "
-              "(WiFi/ntfy unreachable) -- auto-reverted to the previous good image.").c_str(),
+    logStatusDirect("OTA rolled back",
+             (String("Firmware v") + FW_VERSION + " FAILED its 60s health trial ("
+              + otaTrialFaultText(fault) + ") -- auto-reverted to the previous good image.").c_str(),
              "high", "warning");
     {
       char why[72];
@@ -2217,8 +2299,130 @@ static void otaServiceProbation() {
     char m[160];
     snprintf(m, sizeof(m), "Rollback from v%s was refused (esp_err 0x%x: no other bootable app); kept running "
              "this image and committed it. Reflash over serial if it stays unhealthy.", FW_VERSION, (unsigned)rb);
-    logStatus("OTA rollback FAILED", m, "high", "warning");
+    logStatusDirect("OTA rollback FAILED", m, "high", "warning");
   }
+}
+
+// ---- RAIL C: crash watch over a committed pulled update (ota_guard.h) ---
+static void otaWatchSave() {
+  Preferences p;
+  p.begin("fhabox", false);
+  if (otaWatchOn) p.putBytes("watch", &otaWatch, sizeof(otaWatch));
+  else if (p.isKey("watch")) p.remove("watch");
+  p.end();
+}
+
+// The trial passed.
+static void otaWatchBegin() {
+  char prev[16] = "";
+  Preferences p;
+  p.begin("fhacfg", true);
+  if (p.isKey("ota_prev_ver")) p.getString("ota_prev_ver", prev, sizeof(prev));
+  p.end();
+  otaWatchStart(otaWatch, FW_VERSION, prev);
+  otaWatchOn = true;
+  otaWatchRanMs = millis();
+  otaWatchSave();
+}
+
+// Is there a committed, intact, different image in the other slot?
+static bool otaOtherSlotUsable() {
+  const esp_partition_t* run   = esp_ota_get_running_partition();
+  const esp_partition_t* other = esp_ota_get_next_update_partition(nullptr);
+  esp_ota_img_states_t st;
+  esp_app_desc_t mine, theirs;
+  char failed[16] = "";
+  Preferences p;
+  p.begin("fhacfg", true);
+  if (p.isKey("ota_failed_ver")) p.getString("ota_failed_ver", failed, sizeof(failed));
+  p.end();
+  const bool bootable = run && other && run != other
+      && esp_ota_get_state_partition(other, &st) == ESP_OK && st == ESP_OTA_IMG_VALID
+      && esp_ota_get_partition_description(run, &mine) == ESP_OK
+      && esp_ota_get_partition_description(other, &theirs) == ESP_OK
+      && esp_ota_check_rollback_is_possible();
+  return otaCanSwitch(otaWatch, FW_VERSION, failed, bootable,
+                      bootable && memcmp(mine.app_elf_sha256, theirs.app_elf_sha256, sizeof(mine.app_elf_sha256)) == 0);
+}
+
+// Boot the other slot and mark this image invalid. Does not return on success.
+// A saved call stays in NVS, as over any restart. The reason is left for the
+// image that comes up: its restart report says it (v2.0.18 does that too).
+static void otaSwitchBack(bool boxReady) {
+  Preferences p;
+  p.begin("fhacfg", false);
+  p.putString("ota_failed_ver", FW_VERSION);          // first: never fetched again
+  p.remove("ota_prev_ver");
+  p.end();
+  char why[96];
+  snprintf(why, sizeof(why), "Tapout " OTA_FELL_BACK " %s%s: v%s crashed %u times",
+           otaWatch.prev[0] ? "v" : "the previous version", otaWatch.prev, FW_VERSION, (unsigned)otaWatch.count);
+  if (boxReady) noteReboot(why);
+  else {
+    p.begin("fhabox", false);
+    p.putString("why", why);
+    p.putUInt("why_boot", bootCount);
+    p.end();
+  }
+  delay(100);
+  const esp_err_t rb = esp_ota_mark_app_invalid_rollback_and_reboot();
+  p.begin("fhabox", false);                           // refused: still running
+  p.remove("why");
+  p.remove("why_boot");
+  p.end();
+  otaWatch.switched = 1;          // do not ask again (marking the slot invalid is what makes it once)
+  otaWatchSeal(otaWatch);
+  otaWatchSave();
+  char m[120];
+  snprintf(m, sizeof(m), "v%s crashed repeatedly, but going back was refused (esp_err 0x%x). Still running it.",
+           FW_VERSION, (unsigned)rb);
+  logStatusDirect("OTA rollback FAILED", m, "high", "warning");
+}
+
+// Top of setup(), before anything that could crash: count, and go back if due.
+static void otaWatchAtBoot() {
+  Preferences p;
+  p.begin("fhabox", true);
+  const bool have = p.isKey("watch");
+  const bool read = have && p.getBytes("watch", &otaWatch, sizeof(otaWatch)) == sizeof(otaWatch);
+  const bool savedCall = p.getUInt("pcall", 0) != 0;
+  p.end();
+  if (!have) return;
+  const bool unexpected = bootReason == ESP_RST_PANIC || bootReason == ESP_RST_TASK_WDT
+                       || bootReason == ESP_RST_INT_WDT || bootReason == ESP_RST_WDT
+                       || bootReason == ESP_RST_CPU_LOCKUP;    // never power, brownout or an asked-for restart
+  otaWatchOn = read && otaWatchBoot(otaWatch, FW_VERSION, g_onProbation, unexpected);
+  otaWatchSave();
+  if (!otaWatchOn || g_onProbation || !otaWatchDue(otaWatch)) return;
+  switch (otaSwitchAtBoot(otaWatch, otaOtherSlotUsable(), savedCall)) {
+    case OTA_SWITCH_NOW:        otaSwitchBack(false); break;
+    case OTA_SWITCH_AFTER_CALL: otaSwitchDue = true;  break;
+    default: break;
+  }
+}
+
+static void otaWatchService() {
+  static uint32_t lastMs = 0;
+  if (!otaWatchOn || millis() - lastMs < 10000) return;
+  lastMs = millis();
+  // Never while a call is saved and not yet dealt with, confirmed or in flight,
+  // nor while the line is active or has just been (a ring may only have begun).
+  if (otaSwitchDue && !(savedCallEpoch && !savedCallChecked) && !realCallInFlight() && !callPending) {
+    const uint32_t act = lastRingActiveMs;            // read BEFORE millis()
+    if (digitalRead(RING_PIN) == HIGH && millis() - act >= RING_REARM_IDLE_MS
+        && !hubFlushForRestart()) {                   // one send first; all of it is checked again after
+      otaSwitchDue = false;
+      otaSwitchBack(true);
+    }
+  }
+  uint32_t add = 0;
+  if (millis() - otaWatchRanMs >= 10UL * 60UL * 1000UL) {
+    add = (millis() - otaWatchRanMs) / 1000;
+    otaWatchRanMs = millis();
+  }
+  if (!otaWatchRun(otaWatch, millis() / 1000, add)) return;
+  if (otaWatchOver(otaWatch)) otaWatchOn = false;     // 24 h of running: proven
+  otaWatchSave();
 }
 
 // ==================== BLACK BOX + SELF-HEAL (v2.0.10) ==================
@@ -2521,21 +2725,24 @@ static const uint32_t REPORT_RETRY_MS = 60UL * 1000UL;
 // The restart report: sent once per boot, as soon as WiFi is up and the clock is
 // set (or 90 s after WiFi, so a broken NTP can't hold it back forever).
 static void serviceRestartReport() {
-  static uint32_t wifiUpAtMs = 0, lastTryMs = 0;
+  static uint32_t wifiUpAtMs = 0;
   if (restartReported) return;
   // A call saved before the restart goes out FIRST: the report (one more TLS
   // POST) must never delay a crew page. (Also reached via announceOnlineOnce.)
   serviceSavedCall();
   if (savedCallEpoch && !savedCallChecked) return;
+  if (hubRestartWaiting) return;
   if (WiFi.status() != WL_CONNECTED) { wifiUpAtMs = 0; return; }
   if (!wifiUpAtMs) wifiUpAtMs = millis();
   if (!timeSynced() && millis() - wifiUpAtMs < 90000) return;
-  if (lastTryMs && millis() - lastTryMs < REPORT_RETRY_MS) return;
-  lastTryMs = millis();
+  if (restartTryMs && millis() - restartTryMs < REPORT_RETRY_MS) return;
+  restartTryMs = millis();
 
   bool unexpected = true;
   const char* cause;
-  if (rebootWhy[0]) { cause = "requested restart"; unexpected = false; }
+  const OtaRestartWhy recorded = otaRestartWhy(rebootWhy);
+  if (recorded == OTA_WHY_FELL_BACK)  { cause = "crash fall-back"; unexpected = true; }     // high priority
+  else if (recorded == OTA_WHY_ASKED) { cause = "requested restart"; unexpected = false; }
   else switch (bootReason) {
     case ESP_RST_POWERON:    cause = "POWER LOSS: it was unplugged, power-cycled, the reset button was pressed, or the supply cut out"; break;
     case ESP_RST_BROWNOUT:   cause = "BROWNOUT: the power supply sagged too low (check the USB supply/cable)"; break;
@@ -2595,8 +2802,16 @@ static void serviceRestartReport() {
   }
   if (savedCallEpoch) n = appendf(msg, cap, n, " A call was detected before the restart (see the next alert).");
 
-  if (sendNtfy(C.ntfyStatus.c_str(), unexpected ? "Tapout restarted UNEXPECTEDLY" : "Tapout restarted",
-               msg, unexpected ? "high" : "low", unexpected ? "warning,arrows_counterclockwise" : "arrows_counterclockwise")) {
+  const char* rTitle = unexpected ? "Tapout restarted UNEXPECTEDLY" : "Tapout restarted";
+  const char* rPrio  = unexpected ? "high" : "low";
+  const char* rTags  = unexpected ? "warning,arrows_counterclockwise" : "arrows_counterclockwise";
+  if (!hubRestartViaNtfy && hubRoutable()
+      && hubPost(unexpected ? HUB_FAULT : HUB_NOTE, unexpected ? "restart_unexpected" : "other",
+                 rTitle, msg, rPrio, rTags, HUB_K_RESTART)) {
+    hubRestartWaiting = true;                 // serviceHub() reports what became of it
+    return;
+  }
+  if (sendNtfy(C.ntfyStatus.c_str(), rTitle, msg, rPrio, rTags)) {
     restartReported = true;
     onlineAnnounced = true;
   }
@@ -2606,10 +2821,9 @@ static void serviceRestartReport() {
 // firmware (v2.0.9 never erased dumps), so identify the crashed build by its ELF
 // SHA-256 prefix rather than assuming it is the running version.
 static void serviceCrashReport() {
-  static uint32_t lastTryMs = 0;
-  if (!crashPending || !restartReported || WiFi.status() != WL_CONNECTED) return;
-  if (lastTryMs && millis() - lastTryMs < REPORT_RETRY_MS) return;
-  lastTryMs = millis();
+  if (!crashPending || !restartReported || WiFi.status() != WL_CONNECTED || hubCrashWaiting) return;
+  if (crashTryMs && millis() - crashTryMs < REPORT_RETRY_MS) return;
+  crashTryMs = millis();
   char runSha[APP_ELF_SHA256_SZ] = "";
   esp_app_get_elf_sha256(runSha, sizeof(runSha));
   const char* crashSha = (const char*)crashSum.app_elf_sha256;
@@ -2624,6 +2838,11 @@ static void serviceCrashReport() {
     n = appendf(msg, cap, n, " 0x%08lx", (unsigned long)crashSum.exc_bt_info.bt[i]);
   if (thisBuild) n = appendf(msg, cap, n, ". Crashed build = this firmware (v%s, ELF %s): decode with its tapout.ino.elf (addr2line).", FW_VERSION, crashSha);
   else           n = appendf(msg, cap, n, ". Crashed build ELF %s is NOT the running v%s (an earlier firmware): decode with the release whose tapout.ino.elf matches.", crashSha, FW_VERSION);
+  if (!hubCrashViaNtfy && hubRoutable()
+      && hubPost(HUB_FAULT, "restart_unexpected", "Tapout crash report", msg, "high", "boom", HUB_K_CRASH)) {
+    hubCrashWaiting = true;
+    return;
+  }
   if (sendNtfy(C.ntfyStatus.c_str(), "Tapout crash report", msg, "high", "boom")) {
     esp_core_dump_image_erase();             // report each crash once
     crashPending = false;
@@ -2646,14 +2865,31 @@ static uint32_t lastSlogTryMs = 0;
 static bool     lastSlogOk = true;
 
 static bool logStatus(const char* title, const char* body, const char* prio, const char* tags) {
+  if (hubRoutable()) {                    // hub on: it gets first refusal; else ntfy as below
+    uint8_t type; const char* code;
+    hubMapTitle(title, &type, &code);
+    if (hubPost(type, code, title, body, prio, tags, HUB_K_LOG)) return true;
+  }
+  return logStatusDirect(title, body, prio, tags);
+}
+
+// Straight to ntfy, never via the hub: for messages a restart follows (the hub
+// queue is RAM only) and for the OTA trial's own verdict.
+static bool logStatusDirect(const char* title, const char* body, const char* prio, const char* tags) {
+  time_t t = time(nullptr);
+  return logStatusNtfy(title, body, prio, tags, millis(), t > TIME_VALID_EPOCH ? (uint32_t)t : 0);
+}
+
+// The ntfy STATUS route. atMs/epoch = when the message was logged.
+static bool logStatusNtfy(const char* title, const char* body, const char* prio, const char* tags,
+                          uint32_t atMs, uint32_t epoch) {
   // Nothing queued ahead of it and we're online: send now (keeps order).
   if (slogCount == 0 && WiFi.status() == WL_CONNECTED && !callPending
       && sendNtfy(C.ntfyStatus.c_str(), title, body, prio, tags)) return true;
   if (slogCount == SLOG_N) { slogHead = (slogHead + 1) % SLOG_N; slogCount--; slogDropped++; }   // drop oldest
   StatusLogMsg& e = slog[(slogHead + slogCount) % SLOG_N];
-  time_t now = time(nullptr);
-  e.atMs  = millis();
-  e.epoch = now > TIME_VALID_EPOCH ? (uint32_t)now : 0;
+  e.atMs  = atMs;
+  e.epoch = epoch;
   strncpy(e.title, title, sizeof(e.title) - 1); e.title[sizeof(e.title) - 1] = 0;
   strncpy(e.body,  body,  sizeof(e.body)  - 1); e.body[sizeof(e.body) - 1]   = 0;
   strncpy(e.prio,  prio,  sizeof(e.prio)  - 1); e.prio[sizeof(e.prio) - 1]   = 0;
@@ -2738,7 +2974,7 @@ static void serviceSavedCall() {
   snprintf(msg, sizeof(msg), "A real call was detected %s but its pre-alert was not delivered before the "
            "device restarted. %s, so the crew was NOT paged now (dispatch will have paged).",
            known ? when : "(time unknown)", known ? "It is older than 2 min" : "Its age is unknown");
-  if (logStatus("Undelivered call before restart", msg, "high", "warning")) {
+  if (logStatusDirect("Undelivered call before restart", msg, "high", "warning")) {
     savedCallChecked = true;
     boxClearCallIf(savedCallEpoch);            // only if no newer call replaced it
   }
@@ -2812,12 +3048,525 @@ static void serviceBlackBox() {
   }
 }
 
+// ============================ SIZEUP HUB ================================
+// A second, OPTIONAL destination. Off (no task, no sockets, no heap) until a hub
+// url + key are stored. The crew page never goes through here: fireCallAlert()
+// sends it as always and only afterwards hands a copy to hubAfterCrewAttempt().
+//
+// Threads: loop() builds events and copies them into the queue; the hub task
+// (core 0, so it never takes CPU from loop() on core 1; priority 1, below WiFi,
+// lwIP and the 5 ms ring sampler) does the network. They share only HubShared,
+// under hubMux, by value -- no String and no client object crosses over.
+// The hub task is NOT on the task watchdog on purpose: a watchdog reset takes the
+// whole board with it, so a slow hub must never be able to cause one. It does no
+// NVS writes and no Serial output.
+static const uint32_t HUB_TASK_STACK  = 12288;   // TLS handshake + certificate verification
+static const UBaseType_t HUB_TASK_PRIO = 1;
+static const BaseType_t HUB_TASK_CORE = 0;
+static const int32_t  HUB_CONNECT_MS  = 6000;
+static const uint32_t HUB_ANSWER_MS   = 8000;
+static const size_t   HUB_REQ_MAX     = 1536;   // headers: the longest url, key and Access values fit
+static const size_t   HUB_RESP_MAX    = 8192;
+
+struct HubConfig { HubUrl url; char key[160]; char cfId[128]; char cfSecret[160]; };
+struct HubShared {                    // allocated only once a key is configured
+  HubQ      q;
+  HubConfig conf;                     // written by loop(), copied out by the task
+  HubConfig txConf;                   // task only
+  HubEvent  tx;                       // task only
+  HubEvent  build;                    // loop only: event being queued
+  HubEvent  back;                     // loop only: event being handed back
+  char      json[HUB_JSON_MAX];       // task only
+  char      req[HUB_REQ_MAX];         // task only
+  char      resp[HUB_RESP_MAX];       // task only
+  char      bye[3500];                // loop only: messages sent together before a restart
+};
+static HubShared*        hubS = nullptr;
+static SemaphoreHandle_t hubMux = nullptr;
+static TaskHandle_t      hubTask = nullptr;
+static volatile bool     hubEnabled = false;      // configured, not tripped, task running
+static bool              hubTripped = false;      // turned itself off (persisted)
+static volatile uint32_t hubStackFree = 0;
+static uint32_t          hubHeapFree = 0, hubHeapBlock = 0;   // INTERNAL RAM, refreshed by loop()
+static uint32_t          hubHbSeq = 0, hubLastHbMs = 0;
+static bool              hubBootSent = false;
+RTC_NOINIT_ATTR static HubGuard hubGuardRtc;
+
+static bool hubLock()    { return hubMux && xSemaphoreTake(hubMux, pdMS_TO_TICKS(50)) == pdTRUE; }
+static void hubUnlock()  { xSemaphoreGive(hubMux); }
+
+// A crew page is pending or in flight (status events wait).
+static bool hubCrewBusy() {
+  return *(volatile bool*)&callPending
+      || *(volatile uint32_t*)&ringPagesPending != 0
+      || (savedCallEpoch != 0 && !*(volatile bool*)&savedCallChecked);
+}
+
+// May a STATUS message be offered to the hub? Not around a restart or an OTA.
+static bool hubRoutable() {
+  return hubEnabled && !g_onProbation && !pendingRebootMs && !otaInProgress && otaState == PULL_OTA_IDLE;
+}
+
+static void hubHeapRefresh() {
+  hubHeapFree  = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  hubHeapBlock = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+
+// loop() only. Reads cached heap figures: it runs right after a crew send.
+static void hubFillEvent(HubEvent& e, uint8_t type, const char* code, const char* title,
+                         const char* body, const char* prio, const char* tags) {
+  memset(&e, 0, sizeof(e));
+  e.type = type;
+  hubCopy(e.code,  sizeof(e.code),  code);
+  hubCopy(e.title, sizeof(e.title), title);
+  hubCopy(e.text,  sizeof(e.text),  body);
+  hubCopy(e.prio,  sizeof(e.prio),  prio);
+  hubCopy(e.tags,  sizeof(e.tags),  tags);
+  e.atMs = millis();
+  time_t now = time(nullptr);
+  e.epoch = now > TIME_VALID_EPOCH ? (uint32_t)now : 0;
+  HubStatus& s = e.st;
+  hubCopy(s.version, sizeof(s.version), FW_VERSION);
+  s.upS   = millis() / 1000;
+  s.boots = bootCount;
+  s.seq   = hubHbSeq;
+  s.armed = ringDet.armed;
+  const bool low = digitalRead(RING_PIN) == LOW;
+  s.line  = (low && lineLowSinceMs && millis() - lineLowSinceMs >= LINE_STUCK_MS) ? 2 : (low ? 1 : 0);
+  s.rssi  = WiFi.status() == WL_CONNECTED ? (int16_t)WiFi.RSSI() : 0;
+  s.wifiDrops   = wifiDrops;
+  s.heap        = hubHeapFree;
+  s.heapBlock   = hubHeapBlock;
+  s.rings       = ringCount;
+  s.ignored     = ignoredActivity;
+  s.ringPattern = C.ringMode == RD_MODE_PATTERN;
+  s.ringMinMs   = C.ringMinMs;
+  s.ntfyOk      = !ntfyRefusedSinceMs;
+}
+
+// Queue a status event. false = the hub did not take it on; send it the old way.
+static bool hubPost(uint8_t type, const char* code, const char* title, const char* body,
+                    const char* prio, const char* tags, uint8_t kind) {
+  if (!hubEnabled) return false;
+  HubEvent& e = hubS->build;
+  hubFillEvent(e, type, code, title, body, prio, tags);
+  if (!hubLock()) return false;
+  const bool ok = hubOffer(hubS->q, e, kind, millis());
+  hubUnlock();
+  return ok;
+}
+
+// Called by fireCallAlert() right after each crew send has ENDED (sent or
+// failed). Queues the ring once per call. Copies only: no network, no NVS.
+static void hubAfterCrewAttempt(bool simulated, const char* title, const char* body) {
+  if (!hubEnabled) return;
+  static bool     queued = false, queuedSim = false;
+  static uint32_t queuedCall = 0;
+  if (queued && queuedCall == callDetectedMs && queuedSim == simulated) return;   // a retry
+  queued = true; queuedCall = callDetectedMs; queuedSim = simulated;
+  HubEvent& e = hubS->build;
+  hubFillEvent(e, HUB_RING, "", title, body, "", "");
+  e.test  = simulated;
+  e.epoch = callRingEpoch;                        // the second the crew message names
+  e.atMs  = callDetectedMs;
+  if (!simulated && callRestoredEpoch > 1) {      // rang before the restart
+    time_t now = time(nullptr);
+    if (now > TIME_VALID_EPOCH && (uint32_t)now >= callRestoredEpoch)
+      e.atMs = millis() - ((uint32_t)now - callRestoredEpoch) * 1000UL;
+  }
+  if (!hubLock()) return;
+  hubOffer(hubS->q, e, HUB_K_RING, millis());
+  hubUnlock();
+}
+
+// May the ntfy heartbeat be skipped? Never while ntfy is refusing us: that
+// heartbeat is one of the few sends that notices ntfy has started working again.
+static bool hubHeartbeatCovers() {
+  if (!hubEnabled || ntfyRefusedSinceMs || !hubLock()) return false;
+  const bool fresh = hubHeartbeatFresh(hubS->q, millis());
+  hubUnlock();
+  return fresh;
+}
+
+// ------------------------------------------------------------ the hub task
+// Give up a STATUS post between steps when a crew page or a ring needs the room.
+static bool hubShouldYield() {
+  if (hubCrewBusy()) return true;
+  if (!hubLock()) return false;
+  const bool ring = hubRingWaiting(hubS->q);
+  hubUnlock();
+  return ring;
+}
+
+// One POST of hubS->tx. Returns the HTTP status or a HUB_ERR_*.
+static int hubSendOne(bool ring, uint32_t failedSoFar, bool* answerOk) {
+  HubShared& h = *hubS;
+  const HubConfig& c = h.txConf;
+  *answerOk = false;
+
+  // Resolve with lwIP's thread-safe call, not Network.hostByName(), which keeps
+  // unlocked static state that the crew page's own lookup uses.
+  struct addrinfo hints = {};
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  struct addrinfo* found = nullptr;
+  if (lwip_getaddrinfo(c.url.host, nullptr, &hints, &found) != 0 || !found) return HUB_ERR_CONNECT;
+  const IPAddress ip((uint32_t)((struct sockaddr_in*)found->ai_addr)->sin_addr.s_addr);
+  lwip_freeaddrinfo(found);
+
+  WiFiClientSecure client;
+  client.setHandshakeTimeout(TLS_HANDSHAKE_TIMEOUT_S);
+  client.setConnectionTimeout(HUB_CONNECT_MS);
+  // VERIFIED against the pinned roots and the host name. There is no insecure fallback.
+  if (!client.connect(ip, c.url.port, c.url.host, HUB_ROOT_CAS, nullptr, nullptr)) {
+    char err[8];
+    return client.lastError(err, sizeof(err)) == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED ? HUB_ERR_CERT : HUB_ERR_CONNECT;
+  }
+  const time_t now = time(nullptr);
+  if (now > TIME_VALID_EPOCH) {               // dates: mbedTLS on this core does not check them
+    const mbedtls_x509_crt* crt = client.getPeerCertificate();
+    if (!crt || !hubCertDatesOk((uint32_t)now,
+          hubCivilSeconds(crt->valid_from.year, crt->valid_from.mon, crt->valid_from.day,
+                          crt->valid_from.hour, crt->valid_from.min, crt->valid_from.sec),
+          hubCivilSeconds(crt->valid_to.year, crt->valid_to.mon, crt->valid_to.day,
+                          crt->valid_to.hour, crt->valid_to.min, crt->valid_to.sec))) {
+      client.stop();
+      return HUB_ERR_CERT;
+    }
+  }
+  if (!ring && hubShouldYield()) { client.stop(); return HUB_ERR_YIELD; }
+
+  const size_t len = hubBuildJson(h.json, sizeof(h.json), h.tx, millis(), failedSoFar);
+  if (!len) { client.stop(); return 400; }    // cannot be built: drop it, as the hub would
+  char host[sizeof(c.url.host) + 8];
+  if (c.url.port == 443) snprintf(host, sizeof(host), "%s", c.url.host);
+  else                   snprintf(host, sizeof(host), "%s:%u", c.url.host, (unsigned)c.url.port);
+  const bool access = c.cfId[0] && c.cfSecret[0];
+  const int n = snprintf(h.req, sizeof(h.req),
+    "POST %s/api/station/tapout/events HTTP/1.1\r\n"
+    "Host: %s\r\n"
+    "User-Agent: tapout/%s\r\n"
+    "Authorization: Bearer %s\r\n"
+    "%s%s%s%s%s%s"
+    "Content-Type: application/json\r\n"
+    "Accept-Encoding: identity\r\n"
+    "Content-Length: %u\r\n"
+    "Connection: close\r\n\r\n",
+    c.url.base, host, FW_VERSION, c.key,
+    access ? "CF-Access-Client-Id: " : "", access ? c.cfId : "", access ? "\r\n" : "",
+    access ? "CF-Access-Client-Secret: " : "", access ? c.cfSecret : "", access ? "\r\n" : "",
+    (unsigned)len);
+  if (n < 0 || (size_t)n >= sizeof(h.req)) { client.stop(); return HUB_ERR_IO; }
+  if (client.write((const uint8_t*)h.req, (size_t)n) != (size_t)n
+      || client.write((const uint8_t*)h.json, len) != len) { client.stop(); return HUB_ERR_IO; }
+
+  char id[24];
+  hubFormatId(id, sizeof(id), h.tx.boot, h.tx.num);
+  size_t got = 0;
+  int code = HUB_ERR_IO;
+  const uint32_t start = millis();
+  // One deadline for the whole answer. No redirect is ever followed: anything
+  // that is not an acknowledged 200 is a failure.
+  while (millis() - start < HUB_ANSWER_MS && got < sizeof(h.resp) - 1) {
+    const int avail = client.available();
+    if (avail > 0) {
+      const size_t room = sizeof(h.resp) - 1 - got;
+      const int r = client.read((uint8_t*)h.resp + got, (size_t)avail < room ? (size_t)avail : room);
+      if (r <= 0) break;
+      got = hubDropHeaders(h.resp, got + (size_t)r);
+      h.resp[got] = 0;
+      code = hubHttpStatus(h.resp, got);
+      if (code > 0 && code != 200) break;
+      if (code == 200 && hubAnswerOk(h.resp, got, id)) { *answerOk = true; break; }
+    } else if (!client.connected()) {
+      break;
+    } else {
+      vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (!ring && hubShouldYield()) { code = HUB_ERR_YIELD; break; }
+  }
+  client.stop();
+  return code;
+}
+
+static void hubTaskFn(void*) {
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(100));
+    if (!hubEnabled) continue;
+    HubCond cond;
+    cond.linkUp   = WiFi.status() == WL_CONNECTED;
+    cond.crewBusy = hubCrewBusy();
+    cond.hold     = g_onProbation || otaState != PULL_OTA_IDLE || otaInProgress;   // the OTA trial never depends on us
+    if (!hubLock()) continue;
+    const int i = hubPick(hubS->q, cond, millis());
+    bool ring = false;
+    uint32_t num = 0, failed = 0;
+    if (i >= 0) {
+      hubS->tx = hubS->q.e[i].ev;
+      hubS->txConf = hubS->conf;
+      ring = hubS->q.e[i].kind == HUB_K_RING;
+      num = hubS->tx.num;
+      failed = hubS->q.failed;
+      hubSending(hubS->q, i);
+    }
+    hubUnlock();
+    if (i < 0) continue;
+
+    bool answerOk = false;
+    int result = HUB_ERR_HEAP;
+    // Only connect if the crew page's own TLS handshake would still have room.
+    if (hubHeapOk(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                  heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)))
+      result = hubSendOne(ring, failed, &answerOk);
+
+    while (!hubLock()) vTaskDelay(1);
+    if (hubS->q.e[i].ev.num == num) hubResult(hubS->q, i, result, answerOk, millis());
+    hubUnlock();
+    hubStackFree = uxTaskGetStackHighWaterMark(nullptr);
+  }
+}
+
+// ------------------------------------------------------------ settings
+// Read the hub settings from NVS and turn the hub on or off. loop() task only.
+static void hubApplyConfig() {
+  if (inSetupMode) return;
+  char url[240] = "", key[160] = "", cfId[128] = "", cfSecret[160] = "";
+  cfg.begin("fhacfg", /*readOnly=*/true);
+  if (cfg.isKey("hub_url"))       cfg.getString("hub_url", url, sizeof(url));
+  if (cfg.isKey("hub_key"))       cfg.getString("hub_key", key, sizeof(key));
+  if (cfg.isKey("hub_cf_id"))     cfg.getString("hub_cf_id", cfId, sizeof(cfId));
+  if (cfg.isKey("hub_cf_secret")) cfg.getString("hub_cf_secret", cfSecret, sizeof(cfSecret));
+  hubTripped = cfg.isKey("hub_tripped") && cfg.getBool("hub_tripped", false);
+  cfg.end();
+
+  HubConfig next;
+  memset(&next, 0, sizeof(next));
+  const bool want = !hubTripped && hubParseUrl(url, &next.url) && hubHeaderValueOk(key, sizeof(next.key) - 1);
+  if (!want) {
+    hubEnabled = false;                       // the task (if any) idles; queued status goes back to ntfy
+    return;
+  }
+  hubCopy(next.key, sizeof(next.key), key);
+  if (hubHeaderValueOk(cfId, sizeof(next.cfId) - 1))         hubCopy(next.cfId, sizeof(next.cfId), cfId);
+  if (hubHeaderValueOk(cfSecret, sizeof(next.cfSecret) - 1)) hubCopy(next.cfSecret, sizeof(next.cfSecret), cfSecret);
+
+  if (!hubS) {                                // first time: PSRAM, so internal RAM stays for TLS
+    hubMux = xSemaphoreCreateMutex();
+    void* mem = heap_caps_malloc(sizeof(HubShared), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!mem) mem = malloc(sizeof(HubShared));
+    if (!hubMux || !mem) { free(mem); return; }
+    memset(mem, 0, sizeof(HubShared));
+    hubS = (HubShared*)mem;
+    // Unique per boot even if esp_random() repeats before the radio is up: a
+    // repeated id would make the hub drop a ring as a duplicate.
+    hubInit(hubS->q, esp_random() ^ (bootCount * 0x9E3779B1u));
+  }
+  if (!hubLock()) return;
+  hubS->conf = next;
+  hubClearBackoff(hubS->q);
+  hubUnlock();
+  hubHeapRefresh();
+  if (!hubTask && xTaskCreatePinnedToCore(hubTaskFn, "hub", HUB_TASK_STACK, nullptr, HUB_TASK_PRIO,
+                                          &hubTask, HUB_TASK_CORE) != pdPASS) {
+    hubTask = nullptr;
+    hubEnabled = false;
+    return;
+  }
+  hubEnabled = true;
+  hubGuardRun(hubGuardRtc, true, 0);
+}
+
+static bool hubStoreField(const char* arg, size_t maxLen, bool isUrl) {
+  if (!server.hasArg(arg)) return false;
+  const String v = server.arg(arg);
+  if (!v.length()) {                                     // blank = clear (turns the hub off)
+    if (!cfg.isKey(arg)) return false;
+    cfg.remove(arg);
+    return true;
+  }
+  HubUrl u;
+  if (isUrl ? (v.length() > maxLen || !hubParseUrl(v.c_str(), &u)) : !hubHeaderValueOk(v.c_str(), maxLen)) {
+    hubProvisionError = isUrl ? "hub_url must be https://host[:port][/path]"
+                              : "a hub key or Access value has a space or bad character; not stored";
+    return false;
+  }
+  cfg.putString(arg, v);
+  return true;
+}
+
+static bool hubSupplied(const char* arg, size_t maxLen) {
+  return server.hasArg(arg) && hubHeaderValueOk(server.arg(arg).c_str(), maxLen);
+}
+
+// A new hub_url removes the stored key and Access values this request does not
+// replace, BEFORE the url is written (a power cut between cannot pair them).
+static bool hubDropCredsForNewUrl() {
+  if (!server.hasArg("hub_url")) return false;
+  const String v = server.arg("hub_url");
+  HubUrl u;
+  if (v.length() && (v.length() > 239 || !hubParseUrl(v.c_str(), &u))) return false;   // refused: nothing changes
+  char old[240] = "";
+  if (cfg.isKey("hub_url")) cfg.getString("hub_url", old, sizeof(old));
+  const uint8_t drop = hubCredsToDrop(old, v.c_str(),
+                                      hubSupplied("hub_key", sizeof(HubConfig::key) - 1),
+                                      hubSupplied("hub_cf_id", sizeof(HubConfig::cfId) - 1),
+                                      hubSupplied("hub_cf_secret", sizeof(HubConfig::cfSecret) - 1));
+  bool removed = false;
+  if ((drop & HUB_DROP_KEY)       && cfg.isKey("hub_key"))       { cfg.remove("hub_key");       removed = true; }
+  if ((drop & HUB_DROP_CF_ID)     && cfg.isKey("hub_cf_id"))     { cfg.remove("hub_cf_id");     removed = true; }
+  if ((drop & HUB_DROP_CF_SECRET) && cfg.isKey("hub_cf_secret")) { cfg.remove("hub_cf_secret"); removed = true; }
+  if (removed) hubProvisionNote = "hub_url changed: the stored hub key and Access values not sent with it "
+                                  "were removed; send them again";
+  return removed;
+}
+
+// Part of provisionFromArgs(); cfg is open read-write. true = something changed.
+static bool hubProvisionFields() {
+  hubProvisionError = nullptr;
+  hubProvisionNote  = nullptr;
+  if (server.hasArg("hub_clear") && server.arg("hub_clear") == "1") {
+    static const char* const keys[] = { "hub_url", "hub_key", "hub_cf_id", "hub_cf_secret", "hub_tripped" };
+    for (const char* k : keys) if (cfg.isKey(k)) cfg.remove(k);
+    return true;
+  }
+  bool changed = hubDropCredsForNewUrl();
+  changed |= hubStoreField("hub_url", 239, true);
+  const bool keyChanged = hubStoreField("hub_key", sizeof(HubConfig::key) - 1, false);
+  changed |= keyChanged;
+  changed |= hubStoreField("hub_cf_id", sizeof(HubConfig::cfId) - 1, false);
+  changed |= hubStoreField("hub_cf_secret", sizeof(HubConfig::cfSecret) - 1, false);
+  if (keyChanged && server.arg("hub_key").length()) {    // a key provisioned again re-arms a tripped hub
+    if (cfg.isKey("hub_tripped")) cfg.remove("hub_tripped");
+    hubGuardReset(hubGuardRtc);
+  }
+  return changed;
+}
+
+// ------------------------------------------------------------ restart guard
+static void hubBootGuard() {
+  const bool unexpected = bootReason == ESP_RST_PANIC || bootReason == ESP_RST_TASK_WDT
+                       || bootReason == ESP_RST_INT_WDT || bootReason == ESP_RST_WDT
+                       || bootReason == ESP_RST_CPU_LOCKUP;    // brownout / power are not the firmware's fault
+  if (!hubGuardBoot(hubGuardRtc, unexpected)) return;
+  cfg.begin("fhacfg", /*readOnly=*/false);
+  cfg.putBool("hub_tripped", true);
+  cfg.end();
+  hubGuardReset(hubGuardRtc);
+  logStatus("Hub sending turned OFF",                 // hubEnabled is still false: this goes to ntfy
+            "The device restarted unexpectedly twice within 30 min with the sizeup hub on, so it turned "
+            "the hub part off. Crew alerts are unaffected. Provision hub_key again to turn it back on.",
+            "high", "warning");
+}
+
+static void hubServiceGuard() {
+  static uint32_t lastMs = 0;
+  if (!hubS || millis() - lastMs < 10000) return;
+  lastMs = millis();
+  hubGuardRun(hubGuardRtc, hubEnabled, 10);
+}
+
+// ------------------------------------------------------------ loop() side
+static void serviceHub() {
+  if (!hubS) return;
+  static uint32_t heapAtMs = 0;
+  if (millis() - heapAtMs >= 2000) { heapAtMs = millis(); hubHeapRefresh(); }
+
+  if (hubRoutable() && WiFi.status() == WL_CONNECTED) {
+    if (!hubBootSent) hubBootSent = hubPost(HUB_BOOT, "", "Tapout started", "", "", "", HUB_K_BOOT);
+    if (!hubLastHbMs || millis() - hubLastHbMs >= HUB_HB_PERIOD_MS) {
+      hubLastHbMs = millis() ? millis() : 1;
+      hubHbSeq++;
+      hubPost(HUB_HEARTBEAT, "", "Tapout heartbeat", "", "", "", HUB_K_HEARTBEAT);
+    }
+  }
+
+  uint8_t kind = 0;
+  if (!hubLock()) return;
+  const HubHandBack what = hubTake(hubS->q, millis(), hubCrewBusy(), !hubEnabled, &hubS->back, &kind);
+  hubUnlock();
+
+  const HubEvent& e = hubS->back;
+  if (what == HUB_ACCEPTED) {
+    if (kind == HUB_K_RESTART) { hubRestartWaiting = false; restartReported = true; onlineAnnounced = true; }
+    if (kind == HUB_K_CRASH)   { hubCrashWaiting = false; esp_core_dump_image_erase(); crashPending = false; }
+  } else if (what == HUB_USE_NTFY) {
+    if (kind == HUB_K_LOG)     logStatusNtfy(e.title, e.text, e.prio, e.tags, e.atMs, e.epoch);
+    if (kind == HUB_K_RESTART) { hubRestartWaiting = false; hubRestartViaNtfy = true; restartTryMs = 0; }
+    if (kind == HUB_K_CRASH)   { hubCrashWaiting = false; hubCrashViaNtfy = true; crashTryMs = 0; }
+  }
+}
+
+// Before a requested restart: what still waits for the hub and owes ntfy goes
+// there in ONE send (the queue is RAM only). true = a send was made, so the
+// caller comes round again and re-checks for a call before restarting.
+static bool hubFlushForRestart() {
+  if (!hubS || WiFi.status() != WL_CONNECTED || hubCrewBusy() || !hubLock()) return false;
+  bool high = false;
+  const int n = hubDrainOwed(hubS->q, hubS->bye, sizeof(hubS->bye), &high);
+  hubUnlock();
+  if (!n) return false;
+  esp_task_wdt_reset();
+  sendNtfy(C.ntfyStatus.c_str(), "Messages before restart", hubS->bye,
+           high ? "high" : "default", "arrows_counterclockwise");
+  return true;
+}
+
+// ------------------------------------------------------------ status page
+// No secrets: no url, no key, no Access values.
+static HubView hubView() {
+  HubView v = {};
+  if (hubS && hubLock()) {
+    const HubQ& q = hubS->q;
+    v.everTaken = q.everTaken;
+    v.takenAgoS = q.everTaken ? (millis() - q.takenMs) / 1000 : 0;
+    v.failed = q.failed; v.dropped = q.dropped;
+    v.lastError = q.lastError; v.waiting = hubWaitingCount(q);
+    hubUnlock();
+  }
+  return v;
+}
+
+static String hubWebSummary() {
+  if (hubTripped) return F("<span class='pill bad'>OFF</span> turned itself off after repeated restarts; "
+                           "provision hub_key again");
+  if (!hubEnabled) return F("off");
+  const HubView v = hubView();
+  char err[48];
+  hubErrorText(v.lastError, err, sizeof(err));
+  String s = F("on &mdash; last accepted ");
+  if (v.everTaken) { s += v.takenAgoS; s += F(" s ago"); } else s += F("never");
+  s += F(", failures "); s += v.failed;
+  if (err[0]) { s += F(", last error: "); s += err; }
+  return s;
+}
+
+static void hubStatusJson() {
+  const HubView v = hubView();
+  char err[48];
+  hubErrorText(v.lastError, err, sizeof(err));
+  server.sendContent(String(F(",\"hub\":{\"on\":")) + (hubEnabled ? "true" : "false")
+                     + F(",\"tripped\":") + (hubTripped ? "true" : "false"));
+  if (hubS) {
+    server.sendContent(String(F(",\"last_accepted_ms_ago\":"))
+                       + (v.everTaken ? String((unsigned long)v.takenAgoS * 1000UL) : String(F("null"))));
+    server.sendContent(String(F(",\"last_error\":\"")) + err + F("\",\"failed\":") + String((unsigned long)v.failed)
+                       + F(",\"dropped\":") + String((unsigned long)v.dropped) + F(",\"waiting\":") + String(v.waiting));
+    server.sendContent(String(F(",\"task_stack_free\":")) + String((unsigned long)hubStackFree));
+  }
+  server.sendContent(F("}"));
+}
+
 // ============================ SETUP =====================================
 void setup() {
   Serial.begin(115200);
   delay(200);
   Serial.println();
   Serial.println(F("[boot] Tapout starting..."));
+
+  // ---- RAIL B: if we just booted a freshly-flashed image, start the 60 s
+  //      health trial NOW and mark this version failed until it passes. FIRST,
+  //      so that nothing newer than this can crash before it is recorded. ----
+  otaCheckProbationOnBoot();
 
   // ---- Boot diagnostics: reset reason + persistent boot counter ----------
   bootReason   = esp_reset_reason();
@@ -2830,6 +3579,9 @@ void setup() {
   Serial.printf("[boot] boot #%lu, last reset: %s\n",
                 (unsigned long)bootCount, gResetReason);
 
+  // ---- RAIL C: a committed update that keeps crashing goes back ----------
+  otaWatchAtBoot();
+
   // ---- Persistent ring log (restore history across reboot/brownout) ------
   loadRingLog();
 
@@ -2839,10 +3591,6 @@ void setup() {
   // ---- Runtime config from NVS (secrets live here, not in the image) -----
   loadConfig();
   applyRingConfig();            // ring mode / min length from NVS (before the sampler starts)
-
-  // ---- RAIL B: if we just booted a freshly-flashed image, start the 60 s
-  //      health-probation clock NOW (committed/rolled-back later in loop). ---
-  otaCheckProbationOnBoot();
 
   // RGB LED
   pinMode(LED_RED, OUTPUT);
@@ -2900,6 +3648,10 @@ void setup() {
     }
   }
 
+  // ---- sizeup hub: nothing happens here unless a hub key is stored --------
+  hubBootGuard();
+  hubApplyConfig();
+
   // ---- WiFi --------------------------------------------------------------
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);         // keep radio responsive; this is mains-powered
@@ -2935,7 +3687,10 @@ void setup() {
   server.on("/provision",   HTTP_POST, [](){
     if (!requireAuth()) return;               // fail-closed on CHANGE-ME web_pass
     provisionFromArgs();
-    server.send(200, "application/json", "{\"ok\":true}");
+    String out = F("{\"ok\":true");
+    if (hubProvisionError) { out += F(",\"hub_error\":\""); out += hubProvisionError; out += '"'; }
+    if (hubProvisionNote)  { out += F(",\"hub_note\":\"");  out += hubProvisionNote;  out += '"'; }
+    server.send(200, "application/json", out + "}");
     if (server.arg("reboot") == "1") {                 // reuse deferred reboot
       strncpy(pendingRebootWhy, "settings changed via /provision", sizeof(pendingRebootWhy) - 1);
       pendingRebootMs = millis() + 600;
@@ -3003,6 +3758,7 @@ void loop() {
       serviceSavedCall,           // re-send a real call saved before a restart (before STATUS reports)
       serviceExpiredNote,         // log a pre-alert dropped as stale (> 2 min)
       serviceStatusLog,           // resend queued STATUS logs once the network is back (not health checks)
+      serviceHub,                 // hub heartbeat + hand back what the hub did not take (no-op without a key)
       serviceRestartReport,       // once per boot: why it restarted + what it looked like before
       serviceCrashReport,         // once: summary of a saved crash dump
       serviceBlackBox,            // checkpoints, WiFi events, connectivity probe, self-heal
@@ -3017,10 +3773,12 @@ void loop() {
     }
   }
   esp_task_wdt_reset();
+  hubServiceGuard();            // restart guard bookkeeping (RAM only)
   server.handleClient();        // serve status page / json / actions (fast)
 
   // ---- RAIL B: commit or roll back a freshly-flashed image on probation ----
   otaServiceProbation();        // no-op unless we booted PENDING_VERIFY
+  otaWatchService();            // crash watch after an update (no-op otherwise)
 
   // ---- Signed pull-OTA scheduler: check the GitHub manifest on a cadence ----
   // Gated by otaEnabledAndSafe() (enabled + provisioned + real signing key) AND
@@ -3040,7 +3798,9 @@ void loop() {
 
   // Deferred reboot (/reboot, OTA staged) -- lets the HTTP reply flush first.
   if (pendingRebootMs && (int32_t)(millis() - pendingRebootMs) >= 0
-      && !realCallInFlight()) {                // hold while a real call is confirmed / being delivered
+      && !realCallInFlight()                   // hold while a real call is confirmed / being delivered
+      && !g_onProbation                        // a restart during the trial would count as a failed update
+      && !hubFlushForRestart()) {              // one send first; the call is checked again after it
     Serial.println(F("[web] reboot requested"));
     noteReboot(pendingRebootWhy);
     delay(50);
@@ -3137,7 +3897,7 @@ static void ringSample() {
   portEXIT_CRITICAL(&ringMux);
 }
 
-static void ringTimerCb(void*) { ringSample(); }
+static void ringTimerCb(void*) { ringSample(); ringTicks = ringTicks + 1; }
 
 // Push the configured ring mode / threshold into the detector (live; under the
 // sampler's lock so a mode change can't land mid-step).
@@ -3292,11 +4052,15 @@ static void triggerRingPipeline(bool simulated) {
 static void handleHeartbeat() {
   if (lastHeartbeatMs && millis() - lastHeartbeatMs < HEARTBEAT_MS) return;
   if (WiFi.status() != WL_CONNECTED || callPending) return;   // never ahead of a crew alert
+  // While the hub takes heartbeats this one goes once a day. A skip keeps the due
+  // time, so the normal schedule resumes at once if the hub stops taking them.
+  const bool covered = hubHeartbeatCovers();
+  if (hubNtfyHeartbeatSkip(covered, lastHeartbeatMs, millis())) return;
   lastHeartbeatMs = millis();
   heartbeatSeq++;               // monotonic -> a gap reveals a missed beat
   const bool dedicated = hbDedicated();
   uint32_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-  char msg[320];
+  char msg[512];
   if (dedicated) {
     // Compact 1-min beat: enough to see health trends when you do look.
     snprintf(msg, sizeof(msg),
@@ -3318,6 +4082,13 @@ static void handleHeartbeat() {
              (unsigned)ESP.getFreeHeap(), (unsigned)largest, (unsigned)esp_get_minimum_free_heap_size(),
              (int)WiFi.RSSI(), (unsigned)wifiDrops);
   }
+  // Added at the END only (the hub parses the text above). INTERNAL RAM is what
+  // TLS can use; the figures above include PSRAM.
+  const size_t used = strlen(msg);
+  snprintf(msg + used, sizeof(msg) - used, " Internal RAM free %u B, largest internal block %u B.%s",
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+           covered ? " Daily while the sizeup hub takes heartbeats." : "");
   // Health check, not a log: sent live or not at all (never queued/resent late).
   sendNtfy(dedicated ? C.ntfyHb.c_str() : C.ntfyStatus.c_str(), "Tapout heartbeat",
            msg, "min", "green_heart");
@@ -3377,11 +4148,13 @@ static bool sendNtfy(const char* url, const char* title, const char* message,
   if (code > 0 && code < 300) {
     Serial.printf("[ntfy] sent OK (HTTP %d)\n", code);
     netOk();
+    // A refused page that has now gone out was late, not lost (fireCallAlert says so).
+    if (crewSendOpen && !callSimulated && ntfyRefusedCallEpoch == callRingEpoch) ntfyRefusedCallEpoch = 0;
     if (ntfyRefusedSinceMs) {                // publishing is back: say what was missed
       uint32_t mutedS = (millis() - ntfyRefusedSinceMs) / 1000;
       char m[300];
       snprintf(m, sizeof(m), "ntfy.sh refused %u publish%s with HTTP 429 (rate limit / daily quota) over the "
-               "last %s. Everything sent in that window was lost%s. Free-tier cap is 250 messages/day per IP.",
+               "last %s. What was refused and not sent again is lost%s. Free-tier cap is 250 messages/day per IP.",
                (unsigned)ntfyRefusedCount, ntfyRefusedCount == 1 ? "" : "es", fmtDuration(mutedS * 1000UL).c_str(),
                ntfyRefusedCallEpoch ? " -- INCLUDING A REAL CREW PAGE" : "");
       ntfyRefusedSinceMs = 0; ntfyRefusedCount = 0; ntfyAuthFailed = false;
@@ -3400,7 +4173,7 @@ static bool sendNtfy(const char* url, const char* title, const char* message,
   if (code == 429 || code == 403 || code == 401) {
     if (!ntfyRefusedSinceMs) ntfyRefusedSinceMs = millis() ? millis() : 1;
     if (ntfyRefusedCount < 65535) ntfyRefusedCount++;
-    if (crewSendOpen && callRingEpoch) ntfyRefusedCallEpoch = callRingEpoch;   // a real page was refused
+    if (crewSendOpen && callRingEpoch && !callSimulated) ntfyRefusedCallEpoch = callRingEpoch;   // a real page was refused
   }
   netFail(code);
   return false;

@@ -263,21 +263,46 @@ cannot push firmware without that private key. Trust is anchored by the signatur
 thing the IoT VLAN reliably allows).
 
 **RAIL B — Health-gated auto-rollback.** A freshly flashed image boots in
-`ESP_OTA_IMG_PENDING_VERIFY`. `otaCheckProbationOnBoot()` (early in `setup()`)
-detects this and starts a ~60 s trial. `otaServiceProbation()` (in `loop()`,
-after ring handling) requires **WiFi up AND able to reach ntfy** within the
-window:
-- healthy → `esp_ota_mark_app_valid_cancel_rollback()` commits the image and
-  posts "OTA committed" to STATUS;
-- not healthy in time → `esp_ota_mark_app_invalid_rollback_and_reboot()`
-  **automatically reverts** to the previous good slot and posts "OTA ROLLBACK".
+`ESP_OTA_IMG_PENDING_VERIFY`. `otaCheckProbationOnBoot()` (first thing in
+`setup()`) starts a ~60 s trial. `otaServiceProbation()` (in `loop()`) commits
+only when, within the window:
+- the 5 ms ring sampler is ticking and the detector is **armed**,
+- internal RAM is enough for the crew page's TLS (50 KB free, 17 KB in one block),
+- **WiFi is up and ntfy answers**.
 
-The health gate deliberately excludes NTP/web/mDNS so a genuinely working image
-can never false-revert. **Belt-and-suspenders:** if a bad image hangs *before*
-probation runs, the bootloader/task watchdog resets it while still
-PENDING_VERIFY and the bootloader auto-reverts. The old slot is never erased, so
-re-rollback always remains possible. A bad auto-update can never take the alerter
-offline or brick it.
+Otherwise it goes back to the previous image and says which of these failed. A
+call during the trial is paged first and does not cause a rollback by itself (it
+delays one by up to 2 min). A ring line stuck active stops the detector arming,
+so it also sends the device back.
+
+**A version that failed is not fetched again.** At the start of its trial the new
+image records its own version in `ota_failed_ver`; only the commit removes it.
+So a crash or a **power cut inside those 60 s** also leaves that version marked:
+the old image keeps running, and the update needs a **new version number**.
+This also works for an update from v2.0.18. `/reboot` and new settings wait until
+the trial is over.
+
+**RAIL C — Crash watch after the commit.** For the first 24 h of running since a
+pulled update was committed, the device counts unexpected restarts (panic or
+watchdog; never power loss, brownout or an asked-for restart) that happen within
+30 min of starting. At the third, it records the version as failed, marks its own
+slot invalid and boots the previous one, once; the two can never swap back and
+forth. It does so only if the other slot holds a committed, different image. A
+saved, undelivered call gets one start in which to be paged; if that start
+crashes too, the older image takes it over (the call stays in NVS). The image that
+comes up reports the reason in its restart message on STATUS ("Tapout went back
+to …: v… crashed 3 times"; v2.0.18 sends it at low priority, plus its crash
+report at high). An image too broken to reach `setup()` after its commit is not
+covered. An ArduinoOTA flash gets the trial and the watch like a pulled update;
+only a serial flash gets neither. Decisions:
+`tapout/ota_guard.h`; test: `c++ -std=c++17 -o /tmp/tog tools/test_ota_guard.cpp && /tmp/tog`.
+
+Limits of the fall-back:
+- A power cut inside the 60 s trial leaves a good version marked as failed; it
+  needs a new version number.
+- A ring line stuck active for the whole trial does the same.
+- A newer download that fails within the 24 h has already overwritten the other
+  slot, so there is no way back until an update succeeds.
 
 **No update during a call.** Ring handling runs first every loop; `otaSafeToStart()`
 refuses while a call is latched/in-flight or the line is active, and the download
@@ -445,6 +470,7 @@ gracefully if its rule is missing.
 | Direction | Port / proto | Endpoint | Purpose | Status |
 |-----------|--------------|----------|---------|--------|
 | Outbound | TCP 443 | ntfy.sh (`159.203.148.75`) | **Ring alerts (required)** | Confirmed working |
+| Outbound | TCP 443 | the sizeup hub's host name (behind Cloudflare) | [sizeup hub](#sizeup-hub-optional), if used | Add for the hub |
 | Outbound | TCP 443 | `raw.githubusercontent.com` | **Pull-OTA manifest** | Add for OTA |
 | Outbound | TCP 443 | `github.com`, `objects.githubusercontent.com` | **Pull-OTA signed `.bin`** (release asset 302 → CDN) | Add for OTA |
 | Outbound | TCP 443 | `codeload.github.com` | GitHub asset/CDN path (optional) | Add for OTA |
@@ -558,6 +584,89 @@ Let's Encrypt rotation can't fail the CALL path closed; outbound 443 to ntfy is
 pinned to its single IP. **For OTA, authenticity does not rely on TLS at all** —
 it relies on the embedded signing key (RAIL A). If you suspect tampering on the
 alert path, rotate the `ntfy_*` topics via `/provision`.
+
+## sizeup hub (optional)
+
+Tapout can also report to a **sizeup hub**: rings, a heartbeat every 5 minutes,
+and the status messages. It is **off until a hub key is stored**: no extra task,
+no connections, no extra memory, and everything above works as before.
+
+**The crew page does not change.** It is sent first, by the same code, to the
+same topic. The hub gets its copy of a ring only after the first crew send has
+ended, whether it succeeded or failed.
+
+### Turning it on
+
+```
+curl -u crew:<web_pass> http://<device-ip>/provision \
+  -d 'hub_url=https://hub.example.org' \
+  -d 'hub_key=tp1.<id>.<secret>' \
+  -d 'hub_cf_id=<access-client-id>' \
+  -d 'hub_cf_secret=<access-client-secret>'
+```
+
+It applies at once, with no reboot (the setup portal has the same four fields).
+All four are write-only, like `ntfy_token`: never shown on a page, in JSON or on
+serial. `hub_url` must be `https://`.
+
+**Changing `hub_url` removes the stored key and Access values** that are not sent
+in the same request, so a stored key can never be sent to another host (clearing
+the url does the same). The answer says so in `hub_note`. Sending the same url
+again keeps them. NVS keys: `hub_url`, `hub_key`,
+`hub_cf_id`, `hub_cf_secret` (and `hub_tripped`, set by the guard below).
+
+**Firewall:** allow outbound **TCP 443 to the hub's host name**. The hub sits
+behind Cloudflare, so its addresses change: allow by name, or allow Cloudflare's
+published ranges. Without the rule, status messages simply keep going to ntfy.
+
+### Turning it off
+
+`curl -u crew:<web_pass> -d hub_clear=1 http://<device-ip>/provision` removes all
+hub settings. Revoking the key on the hub also works: the device backs off and
+its status messages go to ntfy.
+
+### What goes where
+
+| Message | Hub on and accepting | Hub not accepting |
+|---|---|---|
+| Crew page | ntfy CALL topic (and a copy of the ring to the hub) | ntfy CALL topic |
+| Status messages, restart and crash reports | hub only | ntfy STATUS, after at most about 20 s (45 s if a request is stuck) |
+| Heartbeat | hub, every 5 min; the ntfy one drops to once a day | ntfy heartbeat as before, 6-hourly (from when no hub heartbeat was accepted for 11 min) |
+| OTA staged / trial result / rollback | ntfy STATUS | ntfy STATUS |
+
+The daily ntfy heartbeat is what notices a revoked ntfy token or a used-up quota
+before a real ring does; while ntfy is refusing sends the 6-hourly schedule stays.
+The dead-man check-in is unchanged. An accepted status message is one the hub answered with
+`200`, `"ok":true` and the event's id.
+
+### How it behaves
+
+- A task of its own does the network, on the other core from `loop()`, with a
+  fixed queue (4 slots for rings, 8 for everything else).
+- **TLS is verified** against pinned public roots (`tapout/hub_roots.h`: Google
+  Trust Services, Let's Encrypt including its newer Root YE / YR, SSL.com,
+  Sectigo) and the host name. The
+  certificate's dates are checked once the clock is set. A failed check sends
+  nothing. Redirects are not followed. ntfy is not affected.
+- A ring is retried every 3 s and a status event every 10 s for 2 minutes, then
+  dropped. `400`/`413` are not retried. `401`/`403` pause status events for
+  1 min, doubling to 30 min.
+- While a crew page is pending or being sent, status events wait.
+- It connects only if enough internal memory is left for the crew page's own TLS
+  connection (150 KB free, largest block 68 KB).
+- **Guard:** two crashes or watchdog restarts within 30 minutes of running with
+  the hub on turn the hub part off, and say so on ntfy STATUS and the status
+  page. Provision `hub_key` again to turn it back on.
+- Status page and `/status.json` (`hub`): on/off, last accepted, last error,
+  failures, waiting and task stack headroom.
+- Before a requested restart (`/reboot`, new settings, an update), status
+  messages the hub has not taken yet go to ntfy together, in one send.
+- With or without a hub key, `/status.json` has `heap_internal` and
+  `heap_internal_block`, and the ntfy heartbeat ends with the same two figures
+  (what TLS can use; check them before storing a key).
+
+Host tests:
+`c++ -std=c++17 -o /tmp/thub tools/test_hub_core.cpp && /tmp/thub`
 
 ## Security notes
 
